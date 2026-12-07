@@ -1,0 +1,45 @@
+{
+    "name": "plant_0054",
+    "display_name": "鐵筷子屬",
+    "variant_id": "02",
+    "width": 275,
+    "height": 250,
+    "root_anchor": [
+        0.5012,
+        0.996
+    ],
+    "root_x": 137.82,
+    "root_y": 249,
+    "root_width": 58,
+    "root_ratio": 0.211,
+    "ground_ellipse": [
+        58,
+        32
+    ],
+    "layers": [
+        "layer-red",
+        "layer-green",
+        "layer-blue"
+    ],
+    "source_image": "candidate_plant_0054_鐵筷子屬_v31_3d.png",
+    "true_color": true,
+    "created_at": 1795679891,
+    "status": "ready",
+    "ai_analysis": {
+        "zh_name": "鐵筷子屬",
+        "scientific_name": "Helleborus orientalis",
+        "botanical_height_m": [
+            0.2,
+            0.5
+        ],
+        "plant_type": "flower",
+        "growth_habit": "bush",
+        "suggested_game_height_px": [
+            55,
+            75
+        ],
+        "brief": "毛茛科多年生耐寒宿根草本，掌状复叶深裂质厚，冬春之交顶开杯状下垂的持久花萼。",
+        "status": "success"
+    },
+    "enabled": true
+}

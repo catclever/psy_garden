@@ -1,5 +1,5 @@
 {
-  "generated_at": 1794981043,
+  "generated_at": 1795679892,
   "total_species": 383,
   "plants": [
     {
@@ -609,22 +609,22 @@
       }
     },
     {
-      "id": "plant_0013__02",
+      "id": "plant_0013__03",
       "name": "plant_0013",
       "display_name": "王族海棠",
-      "variant_id": "02",
-      "path_prefix": "assets/plants/plant_0013/02",
-      "width": 224,
+      "variant_id": "03",
+      "path_prefix": "assets/plants/plant_0013/03",
+      "width": 246,
       "height": 250,
       "root_anchor": [
-        0.4968,
+        0.4898,
         0.996
       ],
-      "root_width": 72,
-      "root_ratio": 0.321,
+      "root_width": 45,
+      "root_ratio": 0.183,
       "ground_ellipse": [
-        72,
-        40
+        45,
+        25
       ],
       "true_color": true,
       "layer_files": [
@@ -2521,22 +2521,22 @@
       }
     },
     {
-      "id": "plant_0054__01",
+      "id": "plant_0054__02",
       "name": "plant_0054",
       "display_name": "鐵筷子屬",
-      "variant_id": "01",
-      "path_prefix": "assets/plants/plant_0054/01",
-      "width": 257,
+      "variant_id": "02",
+      "path_prefix": "assets/plants/plant_0054/02",
+      "width": 275,
       "height": 250,
       "root_anchor": [
-        0.5003,
+        0.5012,
         0.996
       ],
-      "root_width": 52,
-      "root_ratio": 0.202,
+      "root_width": 58,
+      "root_ratio": 0.211,
       "ground_ellipse": [
-        52,
-        29
+        58,
+        32
       ],
       "true_color": true,
       "layer_files": [
@@ -6331,22 +6331,22 @@
       }
     },
     {
-      "id": "plant_0134__02",
+      "id": "plant_0134__03",
       "name": "plant_0134",
       "display_name": "银杏",
-      "variant_id": "02",
-      "path_prefix": "assets/plants/plant_0134/02",
-      "width": 228,
+      "variant_id": "03",
+      "path_prefix": "assets/plants/plant_0134/03",
+      "width": 253,
       "height": 250,
       "root_anchor": [
-        0.4874,
+        0.4952,
         0.996
       ],
-      "root_width": 82,
-      "root_ratio": 0.36,
+      "root_width": 88,
+      "root_ratio": 0.348,
       "ground_ellipse": [
-        82,
-        45
+        88,
+        48
       ],
       "true_color": true,
       "layer_files": [
@@ -8381,22 +8381,22 @@
       }
     },
     {
-      "id": "plant_0177__02",
+      "id": "plant_0177__03",
       "name": "plant_0177",
       "display_name": "曼陀罗 (植物)",
-      "variant_id": "02",
-      "path_prefix": "assets/plants/plant_0177/02",
-      "width": 262,
+      "variant_id": "03",
+      "path_prefix": "assets/plants/plant_0177/03",
+      "width": 257,
       "height": 250,
       "root_anchor": [
-        0.494,
+        0.5024,
         0.996
       ],
-      "root_width": 60,
-      "root_ratio": 0.229,
+      "root_width": 85,
+      "root_ratio": 0.331,
       "ground_ellipse": [
-        60,
-        33
+        85,
+        47
       ],
       "true_color": true,
       "layer_files": [

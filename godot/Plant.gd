@@ -53,7 +53,19 @@ var is_selected: bool = false:
 	set(value):
 		if is_selected != value:
 			is_selected = value
+			_sync_soul_glow_uniform()
 			queue_redraw()
+
+static var _shared_material_lut: ImageTexture = null
+var has_surface_map: bool = false
+var surface_map_tex: Texture2D = null
+var has_custom_slot_palette: bool = false
+var has_custom_soul_glow: bool = false
+var slot_colors: PackedColorArray = PackedColorArray()
+var slot_modes: PackedInt32Array = PackedInt32Array()
+var soul_glow_intensity: float = 0.0
+var soul_glow_color: Color = Color(1.0, 0.88, 0.58, 1.0)
+var lantern_optical_strength: float = 1.0
 
 var _prev_red: Sprite2D = null
 var _prev_green: Sprite2D = null
@@ -187,7 +199,153 @@ func set_xray_alpha(alpha_val: float):
 func set_custom_tint(col: Color):
 	custom_tint_color = col
 	if is_video_atlas and sprite_green and sprite_green.material:
-		(sprite_green.material as ShaderMaterial).set_shader_parameter("tint_color", col)
+		var gmat := sprite_green.material as ShaderMaterial
+		if has_surface_map:
+			gmat.set_shader_parameter("tint_color", Color.WHITE)
+		else:
+			gmat.set_shader_parameter("tint_color", col)
+
+static func _set_lut_entry(img: Image, mat_id: int, sss: float, spec: float, tint_resist: float, glow_mult: float, metallic: float, roughness: float, ink_protect: float):
+	if mat_id < 0 or mat_id >= 256:
+		return
+	img.set_pixel(mat_id, 0, Color(
+		clampf(sss, 0.0, 1.0),
+		clampf(spec, 0.0, 1.0),
+		clampf(tint_resist, 0.0, 1.0),
+		clampf(glow_mult * 0.5, 0.0, 1.0)
+	))
+	img.set_pixel(mat_id, 1, Color(
+		clampf(metallic, 0.0, 1.0),
+		clampf(roughness, 0.0, 1.0),
+		clampf(ink_protect, 0.0, 1.0),
+		0.0
+	))
+
+static func get_shared_material_lut() -> ImageTexture:
+	if _shared_material_lut != null:
+		return _shared_material_lut
+	var img := Image.create(256, 2, false, Image.FORMAT_RGBA8)
+	for x in range(256):
+		img.set_pixel(x, 0, Color(0.0, 0.0, 1.0, 0.0))
+		img.set_pixel(x, 1, Color(0.0, 0.9, 1.0, 0.0))
+	# Botanical (1..6)
+	_set_lut_entry(img, 1, 0.00, 0.04, 0.90, 0.00, 0.0, 0.92, 1.0)
+	_set_lut_entry(img, 2, 0.28, 0.10, 0.55, 0.10, 0.0, 0.75, 1.0)
+	_set_lut_entry(img, 3, 0.72, 0.14, 0.10, 0.25, 0.0, 0.65, 1.0)
+	_set_lut_entry(img, 4, 0.85, 0.10, 0.00, 1.00, 0.0, 0.78, 1.0)
+	_set_lut_entry(img, 5, 0.45, 0.55, 0.10, 0.65, 0.0, 0.28, 1.0)
+	_set_lut_entry(img, 6, 0.60, 0.20, 0.00, 1.40, 0.0, 0.50, 0.90)
+	# Character (16..19)
+	_set_lut_entry(img, 16, 0.55, 0.12, 0.95, 0.00, 0.0, 0.65, 1.0)
+	_set_lut_entry(img, 17, 0.20, 0.48, 0.05, 0.15, 0.0, 0.42, 1.0)
+	_set_lut_entry(img, 18, 0.30, 0.85, 0.00, 0.80, 0.0, 0.15, 1.0)
+	_set_lut_entry(img, 19, 0.10, 0.35, 1.00, 0.00, 0.0, 0.35, 1.0)
+	# Garment / Accessory (48..53)
+	_set_lut_entry(img, 48, 0.15, 0.05, 0.05, 0.10, 0.0, 0.90, 1.0)
+	_set_lut_entry(img, 49, 0.35, 0.52, 0.00, 0.25, 0.0, 0.32, 1.0)
+	_set_lut_entry(img, 50, 0.92, 0.25, 0.00, 0.45, 0.0, 0.55, 1.0)
+	_set_lut_entry(img, 51, 0.05, 0.32, 0.20, 0.00, 0.0, 0.50, 1.0)
+	_set_lut_entry(img, 52, 0.00, 0.95, 0.15, 0.60, 1.0, 0.14, 1.0)
+	_set_lut_entry(img, 53, 0.78, 0.82, 0.00, 1.25, 0.0, 0.18, 1.0)
+	# Props (96..99)
+	_set_lut_entry(img, 96, 0.00, 0.08, 0.85, 0.00, 0.0, 0.88, 1.0)
+	_set_lut_entry(img, 97, 0.35, 0.05, 0.15, 0.20, 0.0, 0.88, 1.0)
+	_set_lut_entry(img, 98, 0.95, 0.06, 0.05, 1.50, 0.0, 0.82, 1.0)
+	_set_lut_entry(img, 99, 0.12, 0.78, 0.10, 0.30, 0.0, 0.16, 1.0)
+	_shared_material_lut = ImageTexture.create_from_image(img)
+	return _shared_material_lut
+
+func _ensure_slot_arrays():
+	if slot_colors.size() != 8:
+		slot_colors = PackedColorArray()
+		for _i in range(8):
+			slot_colors.append(Color(1.0, 1.0, 1.0, 0.0))
+	if slot_modes.size() != 8:
+		slot_modes = PackedInt32Array()
+		for _i in range(8):
+			slot_modes.append(0)
+
+func _sync_slot_uniforms():
+	_ensure_slot_arrays()
+	if sprite_green and sprite_green.material:
+		var gmat := sprite_green.material as ShaderMaterial
+		gmat.set_shader_parameter("slot_colors", slot_colors)
+		gmat.set_shader_parameter("slot_modes", slot_modes)
+
+func _sync_soul_glow_uniform():
+	if sprite_green and sprite_green.material:
+		var gmat := sprite_green.material as ShaderMaterial
+		var sel_boost: float = 0.35 if (is_selected and has_surface_map) else 0.0
+		var eff_glow: float = clampf(soul_glow_intensity + sel_boost, 0.0, 2.0)
+		gmat.set_shader_parameter("soul_glow_intensity", eff_glow)
+		gmat.set_shader_parameter("soul_glow_color", Vector3(soul_glow_color.r, soul_glow_color.g, soul_glow_color.b))
+
+func set_surface_map(surf_tex: Texture2D):
+	_ensure_node_refs()
+	_ensure_unique_materials()
+	_ensure_slot_arrays()
+	surface_map_tex = surf_tex
+	has_surface_map = (surf_tex != null)
+	if sprite_green and sprite_green.material:
+		var gmat := sprite_green.material as ShaderMaterial
+		if has_surface_map:
+			var surf_size := Vector2(float(surf_tex.get_width()), float(surf_tex.get_height()))
+			gmat.set_shader_parameter("has_surface_map", true)
+			gmat.set_shader_parameter("surface_tex", surf_tex)
+			gmat.set_shader_parameter("material_lut", get_shared_material_lut())
+			gmat.set_shader_parameter("surface_tex_size", surf_size)
+			gmat.set_shader_parameter("tint_color", Color.WHITE)
+			gmat.set_shader_parameter("lantern_optical_strength", lantern_optical_strength)
+			if is_video_atlas and video_frame_count > 0:
+				var col_idx: int = current_video_frame % max(video_hframes, 1)
+				var row_idx: int = int(floor(float(current_video_frame) / float(max(video_hframes, 1))))
+				var col_w: float = 1.0 / float(max(video_hframes, 1))
+				var row_h: float = 1.0 / float(max(video_vframes, 1))
+				gmat.set_shader_parameter("uv_x_range", Vector2(float(col_idx) * col_w, float(col_idx + 1) * col_w))
+				gmat.set_shader_parameter("uv_y_range", Vector2(float(row_idx) * row_h, float(row_idx + 1) * row_h))
+			else:
+				gmat.set_shader_parameter("uv_x_range", Vector2(0.0, 1.0))
+				gmat.set_shader_parameter("uv_y_range", Vector2(0.0, 1.0))
+			_sync_slot_uniforms()
+			_sync_soul_glow_uniform()
+		else:
+			gmat.set_shader_parameter("has_surface_map", false)
+			gmat.set_shader_parameter("surface_tex", null)
+			_sync_soul_glow_uniform()
+
+func set_slot_palette(colors: Array, strengths: Array, modes: Array):
+	_ensure_slot_arrays()
+	for i in range(8):
+		if i == 0:
+			slot_colors[0] = Color(1.0, 1.0, 1.0, 0.0)
+			slot_modes[0] = 0
+			continue
+		var c: Color = Color.WHITE
+		if i < colors.size():
+			var raw_c = colors[i]
+			if raw_c is Color:
+				c = raw_c
+			elif raw_c is String:
+				c = Color.from_string(str(raw_c), Color.WHITE)
+		var st: float = 0.0
+		if i < strengths.size():
+			st = clampf(float(strengths[i]), 0.0, 1.0)
+		var md: int = 0
+		if i < modes.size():
+			md = 1 if int(modes[i]) != 0 else 0
+		slot_colors[i] = Color(c.r, c.g, c.b, st)
+		slot_modes[i] = md
+	_sync_slot_uniforms()
+
+func set_soul_glow(intensity: float, glow_col: Color = Color(1.0, 0.88, 0.58, 1.0)):
+	soul_glow_intensity = clampf(intensity, 0.0, 2.0)
+	soul_glow_color = glow_col
+	_sync_soul_glow_uniform()
+
+func set_lantern_optical_strength(strength: float):
+	lantern_optical_strength = clampf(strength, 0.0, 2.0)
+	if sprite_green and sprite_green.material:
+		(sprite_green.material as ShaderMaterial).set_shader_parameter("lantern_optical_strength", lantern_optical_strength)
 
 func hit_test_screen(screen_pos: Vector2) -> bool:
 	var hw: float = max(visual_width * 0.42, fp_w * 0.65)
@@ -515,6 +673,7 @@ func setup_video_atlas_turntable(id: String, atlas_tex: Texture2D, hframes: int,
 	_cached_base_rw = root_w_px if root_w_px > 0.0 else 22.0
 	_textures_ready = true
 
+	var init_uv_x_range := Vector2(0.0, 1.0 / float(video_hframes))
 	var init_uv_range := Vector2(0.0, 1.0 / float(video_vframes))
 
 	if sprite_red:
@@ -536,7 +695,8 @@ func setup_video_atlas_turntable(id: String, atlas_tex: Texture2D, hframes: int,
 			var gmat = sprite_green.material as ShaderMaterial
 			gmat.set_shader_parameter("root_uv_y", root_uv_y)
 			gmat.set_shader_parameter("crossfade_alpha", 1.0)
-			gmat.set_shader_parameter("tint_color", custom_tint_color)
+			gmat.set_shader_parameter("tint_color", Color.WHITE if has_surface_map else custom_tint_color)
+			gmat.set_shader_parameter("uv_x_range", init_uv_x_range)
 			gmat.set_shader_parameter("uv_y_range", init_uv_range)
 
 	set_xray_alpha(current_xray_alpha)
@@ -569,13 +729,18 @@ func update_turntable_orbit(orbit_deg: float, delta: float = 0.016, force_instan
 		var f_idx: int = int(round(eff_deg_v / step_v)) % video_frame_count
 		current_video_frame = f_idx
 		current_sector_deg = int(round(float(f_idx) * step_v)) % 360
+		var col_idx: int = f_idx % max(video_hframes, 1)
 		var row_idx: int = int(floor(float(f_idx) / float(max(video_hframes, 1))))
+		var col_w: float = 1.0 / float(max(video_hframes, 1))
 		var row_h: float = 1.0 / float(max(video_vframes, 1))
+		var uv_x := Vector2(float(col_idx) * col_w, float(col_idx + 1) * col_w)
 		var uv_range := Vector2(float(row_idx) * row_h, float(row_idx + 1) * row_h)
 		if sprite_green:
 			sprite_green.frame = f_idx
 			if sprite_green.material:
-				(sprite_green.material as ShaderMaterial).set_shader_parameter("uv_y_range", uv_range)
+				var gmat := sprite_green.material as ShaderMaterial
+				gmat.set_shader_parameter("uv_x_range", uv_x)
+				gmat.set_shader_parameter("uv_y_range", uv_range)
 		for shadow in [sun_shadow, lantern_shadow, incense_shadow]:
 			if shadow:
 				shadow.frame = f_idx

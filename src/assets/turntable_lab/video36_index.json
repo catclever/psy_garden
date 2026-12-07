@@ -1,81 +1,93 @@
 {
-  "updated_at": 1795357345,
+  "updated_at": 1796612792,
   "species": [
     {
-      "plant_id": "plant_0000",
-      "label_ascii": "Calathea",
-      "display_name": "孔雀竹芋",
-      "plant_type": "groundcover",
-      "path_prefix": "assets/turntable_lab/plant_0000_video36",
-      "atlas_file": "atlas_36.webp",
-      "hframes": 6,
-      "vframes": 6,
-      "frame_count": 36,
-      "root_anchor_px": [
-        110.0,
-        212.0
-      ],
-      "crown_h": 188.0,
-      "root_width": 22.0,
-      "gallery_height_px": 140.0,
-      "webp_bytes": 542210
-    },
-    {
-      "plant_id": "plant_0003",
-      "label_ascii": "Poppy",
-      "display_name": "虞美人",
+      "plant_id": "plant_0099",
+      "label_ascii": "Scarlet Larkspur",
+      "display_name": "红翠雀花",
       "plant_type": "flower",
-      "path_prefix": "assets/turntable_lab/plant_0003_video36",
+      "path_prefix": "assets/turntable_lab/plant_0099_video36",
       "atlas_file": "atlas_36.webp",
       "hframes": 6,
       "vframes": 6,
       "frame_count": 36,
       "root_anchor_px": [
-        110.0,
-        206.0
+        220.0,
+        424.0
       ],
-      "crown_h": 165.54,
-      "root_width": 38.0,
-      "gallery_height_px": 115.0,
-      "webp_bytes": 583642
+      "crown_h": 376.0,
+      "root_width": 19.0,
+      "gallery_height_px": 145.0,
+      "webp_bytes": 2406928,
+      "surface_atlas_file": "atlas_36_surf.webp",
+      "surface_cell_w": 220,
+      "surface_cell_h": 220
     },
     {
-      "plant_id": "plant_0005",
-      "label_ascii": "Podocarpus",
-      "display_name": "羅漢松",
+      "plant_id": "plant_0126",
+      "label_ascii": "Wisteria",
+      "display_name": "紫藤属",
+      "plant_type": "shrub",
+      "path_prefix": "assets/turntable_lab/plant_0126_video36",
+      "atlas_file": "atlas_36.webp",
+      "hframes": 6,
+      "vframes": 6,
+      "frame_count": 36,
+      "root_anchor_px": [
+        220.0,
+        393.0
+      ],
+      "crown_h": 354.33,
+      "root_width": 25.0,
+      "gallery_height_px": 170.0,
+      "webp_bytes": 2796444,
+      "surface_atlas_file": "atlas_36_surf.webp",
+      "surface_cell_w": 220,
+      "surface_cell_h": 220
+    },
+    {
+      "plant_id": "plant_0134",
+      "label_ascii": "Ginkgo",
+      "display_name": "银杏",
       "plant_type": "tree",
-      "path_prefix": "assets/turntable_lab/plant_0005_video36",
+      "path_prefix": "assets/turntable_lab/plant_0134_video36",
       "atlas_file": "atlas_36.webp",
       "hframes": 6,
       "vframes": 6,
       "frame_count": 36,
       "root_anchor_px": [
-        110.0,
-        198.0
+        220.0,
+        424.0
       ],
-      "crown_h": 164.3,
-      "root_width": 80.0,
-      "gallery_height_px": 185.0,
-      "webp_bytes": 675028
+      "crown_h": 291.71,
+      "root_width": 88.0,
+      "gallery_height_px": 200.0,
+      "webp_bytes": 1811940,
+      "surface_atlas_file": "atlas_36_surf.webp",
+      "surface_cell_w": 220,
+      "surface_cell_h": 220
     },
     {
-      "plant_id": "plant_0177",
-      "label_ascii": "Datura",
-      "display_name": "曼陀罗",
-      "plant_type": "flower",
-      "path_prefix": "assets/turntable_lab/plant_0177_video36",
+      "plant_id": "plant_0184",
+      "label_ascii": "Bears Paw",
+      "display_name": "熊童子",
+      "plant_type": "groundcover",
+      "path_prefix": "assets/turntable_lab/plant_0184_video36",
       "atlas_file": "atlas_36.webp",
       "hframes": 6,
       "vframes": 6,
       "frame_count": 36,
       "root_anchor_px": [
-        110.0,
-        212.0
+        220.0,
+        344.0
       ],
-      "crown_h": 188.0,
-      "root_width": 60.0,
-      "gallery_height_px": 135.0,
-      "webp_bytes": 674604
+      "crown_h": 284.14,
+      "root_width": 20.0,
+      "gallery_height_px": 140.0,
+      "webp_bytes": 1713164,
+      "surface_atlas_file": "atlas_36_surf.webp",
+      "surface_cell_w": 220,
+      "surface_cell_h": 220
     }
   ]
 }

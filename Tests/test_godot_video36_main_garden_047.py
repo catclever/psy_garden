@@ -260,11 +260,11 @@ class TestGodotVideo36MainGarden047(unittest.TestCase):
             self.assertEqual(non_ascii, [], f"Non-ASCII found in {path.name}: {non_ascii[:10]}")
 
         garden_src = GARDEN_PATH.read_text(encoding="utf-8")
-        self.assertIn('const LAB_ASSET_VER: String = "047"', garden_src)
+        self.assertIn('const LAB_ASSET_VER: String = "072"', garden_src)
 
         demo_html = LIGHT_DEMO_HTML.read_text(encoding="utf-8")
         for marker in (
-            "v=047",
+            "v=072",
             '<dialog id="catalogDrawer" class="zen-panel" popover="manual"',
             '<dialog id="plantInspector" class="zen-panel" popover="manual"',
             "window.PsyGardenBridge",

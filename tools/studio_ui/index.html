@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Psy Garden - Botanist Studio V2</title>
+    <!-- STUDIO_CSS -->
+</head>
+<body>
+    <header class="studio-topbar">
+        <div class="topbar-left">
+            <button
+                type="button"
+                id="drawerToggleBtn"
+                class="drawer-toggle-btn"
+                aria-expanded="false"
+                aria-controls="candidatesDrawer"
+                onclick="toggleCandidatesDrawer()"
+            >
+                📥 2D 审核抽屉 <span id="drawerCandidateBadge" class="badge">0</span>
+            </button>
+            <div class="topbar-brand">🌱 Botanist Studio <span class="brand-v2">V2</span></div>
+        </div>
+        <div class="topbar-right">
+            <div id="globalCanvasBgToggle" class="v36-canvas-bg-toggle" role="group" aria-label="全局预览底色">
+                <button type="button" class="v36-bg-pill" data-bg="light" onclick="setVideo36CanvasBg('light')">默认浅底</button>
+                <button type="button" class="v36-bg-pill active" data-bg="olive" onclick="setVideo36CanvasBg('olive')">🌿 暗橄榄底 (#6D674E)</button>
+            </div>
+            <div id="topSummaryStats" class="topbar-stats">36F: 0 · 🌐 0 · 🎨 0 · 📋 0</div>
+        </div>
+    </header>
+
+    <div class="studio-shell">
+        <!-- Collapsible Left Drawer: 2D Candidates & Trash -->
+        <aside id="candidatesDrawer" class="panel candidates-drawer" aria-label="2D 原图审核抽屉">
+            <div class="drawer-header">
+                <div class="tab-header">
+                    <button type="button" id="tabCandidatesBtn" class="tab-btn active" onclick="switchLeftTab('candidates')">📥 备选审批区 <span id="candidateCount" class="badge">0</span></button>
+                    <button type="button" id="tabTrashBtn" class="tab-btn" onclick="switchLeftTab('trash')">🗑️ 回收区 <span id="trashCount" class="badge">0</span></button>
+                </div>
+                <div class="drawer-header-actions">
+                    <span id="confirmedCandidateBadge" class="badge badge-gold">已确认: <span id="confirmedCount">0</span></span>
+                    <button type="button" id="emptyTrashBtn" class="btn-danger" style="display:none; padding:5px 10px; font-size:12px;" onclick="purgeAllTrash()">🧹 一键清空</button>
+                    <button type="button" class="drawer-close-btn" title="收起 2D 审核抽屉" aria-label="收起抽屉" onclick="toggleCandidatesDrawer(false)">&times;</button>
+                </div>
+            </div>
+            <p class="subtitle" id="leftSubtitle">单击植物图片可切换【已确认】（金色高亮）；后台持久化记录，自动化脚本可精准读取处理。</p>
+            <div class="gallery drawer-gallery" id="candidatesGallery">
+                <div class="empty-state">正在加载...</div>
+            </div>
+            <div class="gallery drawer-gallery" id="trashGallery" style="display:none;">
+                <div class="empty-state">项目回收区为空</div>
+            </div>
+        </aside>
+
+        <!-- Main Full-Width Workspace: Unified 36F Factory & 2D Asset Gallery -->
+        <main class="panel studio-main">
+            <div class="main-toolbar">
+                <div class="main-toolbar-left">
+                    <h1 class="main-title">🔄 36F 立体资产工厂</h1>
+                    <span class="badge" id="assetsTotalCount">0 启用 / 0 资产</span>
+                    <div class="filter-pills" id="assetFilterPills">
+                        <button type="button" class="filter-pill active" data-filter="video36" onclick="setAssetFilter('video36')">🔄 360° 转盘</button>
+                        <button type="button" class="filter-pill" data-filter="queue" onclick="setAssetFilter('queue')">📋 待 36F 生产 <span id="queueTabBadge" class="badge">0</span></button>
+                        <button type="button" class="filter-pill" data-filter="all" onclick="setAssetFilter('all')">全部</button>
+                        <button type="button" class="filter-pill" data-filter="enabled" onclick="setAssetFilter('enabled')">✅ 使用中</button>
+                        <button type="button" class="filter-pill" data-filter="disabled" onclick="setAssetFilter('disabled')">🚫 不使用</button>
+                    </div>
+                </div>
+                <div class="main-toolbar-right">
+                    <button type="button" id="batchDisableBtn" class="btn-disable-batch" style="display:none;" onclick="setSelectedAssetsEnabled(false)">🚫 设为不使用 (<span id="selectedDisableCount">0</span>)</button>
+                    <button type="button" id="batchEnableBtn" class="btn-enable-batch" style="display:none;" onclick="setSelectedAssetsEnabled(true)">✅ 恢复使用 (<span id="selectedEnableCount">0</span>)</button>
+                    <button type="button" id="batchResliceBtn" class="btn-reslice" style="display:none; padding:6px 14px; font-size:12px;" onclick="resliceSelectedGrayscaleAssets()">🎨 升级真彩 (<span id="selectedGrayscaleCount">0</span>)</button>
+                </div>
+            </div>
+
+            <!-- 36F QA Gate Triage & Surface Map Batch Bar -->
+            <div id="v36QaTriageBar" class="v36-qa-triage-bar">
+                <div class="v36-triage-row">
+                    <div class="v36-qa-pills" id="v36QaFilterPills">
+                        <button type="button" class="v36-qa-pill active" data-qa-filter="all" onclick="setV36QaFilter('all')">全部 36F (<span id="v36QaCountAll">0</span>)</button>
+                        <button type="button" class="v36-qa-pill" data-qa-filter="PASS" onclick="setV36QaFilter('PASS')">🟢 通过 (<span id="v36QaCountPass">0</span>)</button>
+                        <button type="button" class="v36-qa-pill" data-qa-filter="WARN" onclick="setV36QaFilter('WARN')">🟡 待复核 (<span id="v36QaCountWarn">0</span>)</button>
+                        <button type="button" class="v36-qa-pill" data-qa-filter="FAIL" onclick="setV36QaFilter('FAIL')">🔴 失败 (<span id="v36QaCountFail">0</span>)</button>
+                        <button type="button" class="v36-qa-pill" data-qa-filter="draft" onclick="setV36QaFilter('draft')">📝 草稿 (<span id="v36QaCountDraft">0</span>)</button>
+                        <button type="button" class="v36-qa-pill" data-qa-filter="published" onclick="setV36QaFilter('published')">🌐 已发布 (<span id="v36QaCountPublished">0</span>)</button>
+                        <button type="button" class="v36-qa-pill" data-qa-filter="surf_ready" onclick="setV36QaFilter('surf_ready')">🎨 已切层 (<span id="v36SurfCountReady">0</span>)</button>
+                        <button type="button" class="v36-qa-pill" data-qa-filter="surf_missing" onclick="setV36QaFilter('surf_missing')">⚪ 待切层 (<span id="v36SurfCountMissing">0</span>)</button>
+                    </div>
+                    <div class="v36-qa-actions">
+                        <button type="button" id="v36QaAuditBtn" class="btn-reslice-secondary" onclick="runVideo36QaAudit()">🔍 全量 QA 体检</button>
+                        <button type="button" id="v36BatchPublishBtn" class="btn-reslice" onclick="batchPublishVideo36PassDrafts()">🚀 批量发布 🟢 达标草稿</button>
+                        <span id="v36QaToast" class="v36-qa-toast"></span>
+                    </div>
+                </div>
+                <div id="v36SurfaceBatchBar" class="v36-surface-batch-bar">
+                    <div class="v36-surf-batch-left">
+                        <button type="button" class="v36-flow-btn" onclick="selectMissingSurfaceAssets()">⚪ 全选待切层</button>
+                        <button type="button" class="v36-flow-btn" onclick="selectVisibleVideo36Assets()">☑ 全选当前</button>
+                        <button type="button" class="v36-flow-btn" onclick="clearSelectedVideo36Assets()">✕ 清空</button>
+                        <span id="v36SurfSelectedCount" class="v36-surf-sel-badge">已选 0 株</span>
+                    </div>
+                    <div class="v36-surf-batch-right">
+                        <label class="v36-inline-label">后端
+                            <select id="v36BatchSurfBackend">
+                                <option value="gemini_flow">gemini_flow</option>
+                                <option value="heuristic">heuristic</option>
+                            </select>
+                        </label>
+                        <label class="v36-inline-label">Profile
+                            <select id="v36BatchSurfProfile">
+                                <option value="botanical">botanical</option>
+                            </select>
+                        </label>
+                        <label class="v36-inline-chk">
+                            <input type="checkbox" id="v36BatchSurfForceChk" />
+                            <span>强制重算</span>
+                        </label>
+                        <button type="button" id="v36BatchSurfRunBtn" class="btn-reslice" onclick="runBatchSurfaceMap()">🎨 批量 Surface Map 切层</button>
+                        <span id="v36SurfBatchStatus" class="v36-qa-toast"></span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Queue View Panel -->
+            <div id="v36QueuePanel" class="v36-queue-panel" style="display:none;">
+                <div class="v36-queue-header">
+                    <div>
+                        <strong style="color:#f2cc60;">📋 待 36F 生产队列</strong>
+                        <span id="v36QueueSummaryText" class="subtitle" style="margin:0 0 0 8px;">0 个队列物种</span>
+                    </div>
+                    <div style="display:flex; gap:8px; align-items:center;">
+                        <button type="button" id="v36QueuePrepBatchBtn" class="btn-reslice" onclick="runQueuePrepBatch()">🚀 一键批量 Prep 未备图队列</button>
+                        <span id="v36QueueToast" class="v36-qa-toast"></span>
+                    </div>
+                </div>
+                <div id="v36QueueList" class="v36-queue-grid"></div>
+                <details id="unbuilt2dDetails" class="v36-details" open>
+                    <summary>🌱 未建 36F 的已入库 2D 资产入队池 (<span id="unbuilt2dCountText">0</span>)</summary>
+                    <div class="v36-unbuilt-toolbar">
+                        <button type="button" class="v36-flow-btn" onclick="toggleAllUnbuilt2d(true)">☑ 全选</button>
+                        <button type="button" class="v36-flow-btn" onclick="toggleAllUnbuilt2d(false)">✕ 取消</button>
+                        <button type="button" class="btn-restore" style="padding:5px 12px;" onclick="enqueueSelectedUnbuilt2d()">➕ 加入 36F 待生产队列</button>
+                    </div>
+                    <div id="unbuilt2dGrid" class="v36-unbuilt-grid"></div>
+                </details>
+            </div>
+
+            <p class="subtitle" id="mainSubtitle">36F 主资产工厂按 species 去重展示，支持纯 36F / 非植物资产、QA 门禁与 Surface Map 切层管理。</p>
+            <div class="gallery main-gallery" id="assetsGallery">
+                <div class="empty-state">正在加载...</div>
+            </div>
+        </main>
+    </div>
+
+    <!-- Modal: Process 2D Candidate -->
+    <div id="processModal" class="modal-overlay">
+        <div class="modal-content" style="position:relative;">
+            <div id="processModalSpinner" class="img-spinner-overlay" style="display:none; border-radius:8px;">
+                <div class="spinner-circle"></div>
+                <span class="spinner-text">正在智能切片打包入库...</span>
+            </div>
+            <h2 style="margin-top:0; color:#58a6ff;">入库打包</h2>
+            <p style="color:#8b949e; font-size:13px; margin:0 0 4px 0;">1. 英文资产代号 (必填，唯一标识):</p>
+            <input type="text" id="plantNameInput" placeholder="例如: bamboo / glowing_mushroom" />
+            <p style="color:#8b949e; font-size:13px; margin:14px 0 4px 0;">2. 中文植物别名 (选填，展示名):</p>
+            <input type="text" id="plantTitleInput" placeholder="例如: 翠竹 / 幽光蘑菇" />
+            <input type="hidden" id="candidateFilename" />
+            <div class="process-v36-options">
+                <label class="process-chk-label">
+                    <input type="checkbox" id="queueVideo36Chk" checked />
+                    <span>📋 入库并推送至 36F 待生产队列</span>
+                </label>
+                <label class="process-chk-label">
+                    <input type="checkbox" id="autoPrepVideo36Chk" />
+                    <span>⚡ 入库后立即执行 36F Prep（生成 0°/180° 轮廓锁与提示词）</span>
+                </label>
+            </div>
+            <div style="display:flex; gap:10px; margin-top:18px;">
+                <button type="button" id="cancelBtn" style="background:#21262d; flex:1;">取消</button>
+                <button type="button" id="confirmBtn" style="flex:1;">自动切片并入库</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: 2D Layer Inspector -->
+    <div id="layerModal" class="modal-overlay">
+        <div class="layer-modal-content">
+            <div class="modal-header">
+                <div>
+                    <h2 id="layerModalTitle" style="margin:0; color:#58a6ff; font-size:18px;">🌱 植物图层检视</h2>
+                    <div id="layerModalSubtitle" style="color:#8b949e; font-size:12px; margin-top:4px;"></div>
+                </div>
+                <div style="display:flex; align-items:center; gap:10px;">
+                    <button type="button" id="modalOpenVideo36Btn" class="btn-v36-open" style="font-size:12px; padding:6px 12px; margin-top:0;">🔄 36F工坊</button>
+                    <button type="button" id="modalResliceAssetBtn" class="btn-reslice">🎨 重新切片(升级真彩)</button>
+                    <button type="button" id="modalToggleEnabledBtn" class="btn-toggle-disabled" style="padding:6px 12px; border-radius:6px; font-size:12px;">🚫 设为不使用</button>
+                    <button type="button" id="modalRemoveAssetBtn" class="btn-danger" style="padding:6px 12px; border-radius:6px; font-size:12px;">移出资产</button>
+                    <button type="button" class="modal-close-btn" onclick="closeLayerModal()">&times;</button>
+                </div>
+            </div>
+            <div class="layer-modal-body">
+                <div class="layer-composite-pane">
+                    <div class="pane-title">🎨 实时合成预览 & 相对色相微调</div>
+                    <div class="checkerboard-box" id="compositePreviewBox"></div>
+                    <div style="margin-top:4px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                            <span style="font-size:12px; font-weight:bold; color:#8b949e;">分层显隐 & 色相调色盘:</span>
+                            <button type="button" class="btn-reset-filter" onclick="resetAllLayerFilters()">↺ 重置全部通道</button>
+                        </div>
+                        <div id="layerToggleList" style="display:flex; flex-direction:column; gap:6px;"></div>
+                    </div>
+                    <div style="margin-top:4px;">
+                        <div style="font-size:11px; color:#8b949e; margin-bottom:4px;">实时 CSS 滤镜输出 (点击可复制):</div>
+                        <div id="combinedCssCode" style="background:#0d1117; border:1px solid #30363d; border-radius:6px; padding:6px 10px; font-family:monospace; font-size:11px; color:#58a6ff; cursor:pointer;" onclick="copyCombinedCss()" title="点击复制 CSS 代码">/* 保持原生色彩 */</div>
+                    </div>
+                </div>
+                <div class="layer-slices-pane">
+                    <div class="pane-title">🧩 各图层切片展开 (点击“🔗 查看原图”可直接新窗口打开原PNG)</div>
+                    <div class="slices-grid" id="layerSlicesGrid"></div>
+                    <div id="layerAiAnalysisCard" style="margin-top:16px;"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: 440px Retina 36F & Oklab Surface Workbench -->
+    <dialog id="video36Dialog" closedby="any" aria-labelledby="video36DialogTitle">
+        <div class="modal-header" style="margin-bottom:0;">
+            <div>
+                <h2 id="video36DialogTitle" style="margin:0; color:#f2cc60; font-size:18px;">🔄 360° 立体转盘工坊</h2>
+                <div id="v36Subtitle" style="color:#8b949e; font-size:12px; margin-top:4px;"></div>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px;">
+                <button type="button" id="v36PublishBtn" class="btn-reslice" onclick="toggleVideo36Publish()">🌐 发布到花园 36F</button>
+                <button type="button" id="v36CloseBtn" class="modal-close-btn" aria-label="关闭 360° 工坊">&times;</button>
+            </div>
+        </div>
+        <div class="v36-body">
+            <div class="v36-left">
+                <div class="v36-stage-tabs" id="v36ViewTabs">
+                    <button type="button" class="v36-tab-btn active" data-view="turntable" onclick="setVideo36PreviewMode('turntable')">🔄 360° 动态转盘</button>
+                    <button type="button" class="v36-tab-btn" data-view="iou" onclick="setVideo36PreviewMode('iou')">🪞 0°/180° 轮廓锁</button>
+                    <button type="button" class="v36-tab-btn" data-view="sheet" onclick="setVideo36PreviewMode('sheet')">🧩 36帧拼版</button>
+                    <button type="button" class="v36-tab-btn" data-view="raw" onclick="setVideo36PreviewMode('raw')">🎬 原视频抽帧</button>
+                    <button type="button" class="v36-tab-btn" data-view="surf_preview" onclick="setVideo36PreviewMode('surf_preview')">🎨 四联材质审查</button>
+                    <button type="button" class="v36-tab-btn" data-view="f0_semantic" onclick="setVideo36PreviewMode('f0_semantic')">🗺️ F0 语义分区</button>
+                </div>
+                <div class="v36-preview-frame" id="v36PreviewFrame">
+                    <div id="v36CanvasBgToggle" class="v36-canvas-bg-toggle">
+                        <button type="button" class="v36-bg-pill" data-bg="light" onclick="setVideo36CanvasBg('light')">默认浅底</button>
+                        <button type="button" class="v36-bg-pill active" data-bg="olive" onclick="setVideo36CanvasBg('olive')">🌿 暗橄榄底 (#6D674E)</button>
+                    </div>
+                    <div id="v36ChannelBar" class="v36-channel-bar">
+                        <button type="button" class="v36-ch-btn active" data-channel="albedo" onclick="setSurfaceChannelMode('albedo')">真彩 Albedo</button>
+                        <button type="button" class="v36-ch-btn" data-channel="oklab" onclick="setSurfaceChannelMode('oklab')">✨ Oklab 试色</button>
+                        <button type="button" class="v36-ch-btn" data-channel="mat" onclick="setSurfaceChannelMode('mat')">R 材质 ID</button>
+                        <button type="button" class="v36-ch-btn" data-channel="slot" onclick="setSurfaceChannelMode('slot')">G 换色槽位</button>
+                        <button type="button" class="v36-ch-btn" data-channel="trans" onclick="setSurfaceChannelMode('trans')">B 透光锁墨</button>
+                        <button type="button" class="v36-ch-btn" data-channel="glow" onclick="setSurfaceChannelMode('glow')">A 灵魂微光</button>
+                    </div>
+                    <div id="v36CanvasStack" class="v36-canvas-stack" style="background:#6D674E;">
+                        <canvas id="v36GlCanvas" width="260" height="260" class="v36-gl-canvas"></canvas>
+                        <canvas id="v36Canvas" width="260" height="260" class="v36-overlay-canvas"></canvas>
+                    </div>
+                    <img id="v36StaticImg" style="display:none;" alt="360° 阶段预览" />
+                    <div id="v36SpinControls" class="v36-spin-controls">
+                        <button type="button" id="v36SpinPlayBtn" class="v36-tab-btn" onclick="toggleVideo36AutoSpin()">⏸ 暂停</button>
+                        <input type="range" id="v36AngleSlider" min="0" max="350" step="10" value="0" oninput="onVideo36SliderChange(this.value)" />
+                        <span id="v36AngleReadout" style="font-family:monospace; color:#f2cc60; min-width:56px; text-align:right;">F00 000°</span>
+                    </div>
+                    <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:#8b949e; cursor:pointer; user-select:none;">
+                        <input type="checkbox" id="v36ShowPivotChk" checked onchange="drawVideo36Frame()" />
+                        <span>🎯 显示根部枢轴红点 & 占地椭圆</span>
+                    </label>
+                    <div id="v36WebglStatusLine" class="v36-webgl-status">WebGL 无损 Surface 引擎就绪</div>
+                </div>
+            </div>
+            <div class="v36-right">
+                <div id="v36QaBanner" class="v36-qa-banner"></div>
+                <div class="v36-metrics-grid" id="v36MetricsGrid"></div>
+                <div id="v36RepairBar" class="v36-repair-bar">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+                        <span style="font-weight:600; color:#f2cc60;">🛠️ 一键本地快修 (5s 重切 Atlas)</span>
+                        <span id="v36RepairStateText" style="font-size:11px; color:#8b949e;"></span>
+                    </div>
+                    <div class="v36-repair-controls">
+                        <button type="button" id="v36FlipSpinBtn" class="v36-flow-btn" onclick="resliceVideo36FlipSpin()">⇄ 翻转顺逆时针重切</button>
+                        <select id="v36RepairKeyModeSelect" aria-label="快速抠图模式">
+                            <option value="pockets">pockets (穿透树冠镂空)</option>
+                            <option value="strict_pockets">strict_pockets (保护白花瓣)</option>
+                            <option value="border_only">border_only (仅外圈)</option>
+                        </select>
+                        <button type="button" id="v36ResliceKeyBtn" class="btn-reslice-secondary" onclick="resliceVideo36KeyMode()">✂️ 按所选抠图重切</button>
+                    </div>
+                </div>
+
+                <!-- Surface Map Slicing & Oklab Recolor Workbench -->
+                <div id="v36SurfacePanel" class="v36-surface-panel">
+                    <div class="v36-surf-header">
+                        <span style="font-weight:600; color:#7ee787;">🎨 Surface Map 切层与 Oklab 试色工作台</span>
+                        <span id="v36SurfaceStatusBadge" class="badge">⚪ 待切层</span>
+                    </div>
+                    <div id="v36SurfaceMetaTags" class="v36-surf-meta-tags"></div>
+                    <div class="v36-surf-run-controls">
+                        <select id="v36SurfBackendSelect" aria-label="Surface 切层后端">
+                            <option value="gemini_flow">gemini_flow (Gemini F0 + 光流)</option>
+                            <option value="heuristic">heuristic (离线 Lab 快速分割)</option>
+                        </select>
+                        <select id="v36SurfProfileSelect" aria-label="Surface Profile">
+                            <option value="botanical">botanical (植物)</option>
+                        </select>
+                        <label class="v36-inline-chk">
+                            <input type="checkbox" id="v36SurfForceChk" />
+                            <span>强制重算</span>
+                        </label>
+                        <button type="button" id="v36SurfRunBtn" class="btn-reslice" onclick="runSingleSurfaceMap()">🎨 生成 / 重切 Surface Map</button>
+                    </div>
+                    <div id="v36OklabWorkbench" class="v36-oklab-workbench" style="display:none;">
+                        <div class="v36-oklab-presets" id="v36MoodPresetsBar">
+                            <button type="button" class="v36-flow-btn" onclick="applySurfaceMoodPreset('natural')">🌿 自然原色</button>
+                            <button type="button" class="v36-flow-btn" onclick="applySurfaceMoodPreset('moonlight')">🌙 月光冷调</button>
+                            <button type="button" class="v36-flow-btn" onclick="applySurfaceMoodPreset('autumn')">🍂 秋意霜染</button>
+                            <button type="button" class="v36-flow-btn" onclick="applySurfaceMoodPreset('dream')">✨ 梦境微光</button>
+                        </div>
+                        <div class="v36-dye-mode-row">
+                            <span style="color:#8b949e; font-size:11px;">Oklab 染色模式:</span>
+                            <label class="v36-inline-chk">
+                                <input type="radio" name="v36DyeMode" value="0" checked onchange="setOklabDyeMode(0)" />
+                                <span>心境微偏 (Mood Shift)</span>
+                            </label>
+                            <label class="v36-inline-chk">
+                                <input type="radio" name="v36DyeMode" value="1" onchange="setOklabDyeMode(1)" />
+                                <span>彻底换色 (Full Dye)</span>
+                            </label>
+                        </div>
+                        <div id="v36OklabSlotsList" class="v36-oklab-slots"></div>
+                        <div class="v36-soul-glow-row">
+                            <label style="font-size:11px; color:#8b949e;">✨ Soul Glow 呼吸微光</label>
+                            <input type="range" id="v36SoulGlowRange" min="0" max="2" step="0.05" value="0" oninput="onSoulGlowChange()" />
+                            <span id="v36SoulGlowVal" class="slider-val" style="min-width:36px;">0.00</span>
+                            <input type="color" id="v36SoulGlowColor" value="#ffe094" oninput="onSoulGlowChange()" title="Soul Glow 发光色" />
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Secondary Pipeline Config & Flow Upload (collapsed by default for noise reduction) -->
+                <details id="v36AdvancedDetails" class="v36-details">
+                    <summary>⚙️ 高级管线参数 & Google Flow 外部投喂</summary>
+                    <div class="v36-details-body">
+                        <div class="v36-config-grid">
+                            <div>
+                                <label style="color:#8b949e;">旋转模式 (--mode)</label>
+                                <select id="v36ModeSelect">
+                                    <option value="2half">2half (常规 0→180→360 双半圈)</option>
+                                    <option value="single360">single360 (单段 360° Flow 旋转)</option>
+                                    <option value="4quarter">4quarter (宽幅四象限防压扁)</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label style="color:#8b949e;">抠图策略 (--key-mode)</label>
+                                <select id="v36KeyModeSelect">
+                                    <option value="auto">auto (自动识别白花/暗腔)</option>
+                                    <option value="pockets">pockets (穿透树冠镂空)</option>
+                                    <option value="strict_pockets">strict_pockets (保护白色花瓣)</option>
+                                    <option value="border_only">border_only (仅外圈)</option>
+                                </select>
+                            </div>
+                            <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+                                <input type="checkbox" id="v36Mirror270Chk" />
+                                <span>4quarter 镜像 Q0 导引 270°</span>
+                            </label>
+                            <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+                                <input type="checkbox" id="v36ForceChk" />
+                                <span>强制覆盖重算 (--force)</span>
+                            </label>
+                        </div>
+                        <div class="v36-flow-box">
+                            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+                                <span style="font-weight:600; color:#58a6ff;">🎬 Google Flow 外部投喂 & MP4 回流</span>
+                                <label style="display:flex; align-items:center; gap:5px; font-size:11px; color:#8b949e; cursor:pointer;">
+                                    <input type="checkbox" id="v36AutoAtlasChk" checked />
+                                    <span>传齐后自动切片 Atlas (草稿态)</span>
+                                </label>
+                            </div>
+                            <div class="v36-flow-row">
+                                <a id="v36DlFrontBtn" class="v36-flow-btn" download="000_front.png" href="#">⬇ 0° 正面图</a>
+                                <a id="v36DlRearBtn" class="v36-flow-btn" download="180_rear.png" href="#">⬇ 180° 背面图</a>
+                                <button type="button" class="v36-flow-btn" onclick="copyFlowPrompt('half_a')">📋 复制 Half A 提示词</button>
+                                <button type="button" class="v36-flow-btn" onclick="copyFlowPrompt('half_b')">📋 复制 Half B 提示词</button>
+                                <button type="button" class="v36-flow-btn" onclick="copyFlowPrompt('single_360')">📋 复制 单段 360° 提示词</button>
+                            </div>
+                            <div class="v36-flow-row">
+                                <label class="v36-flow-btn" id="v36LblHalfA" style="cursor:pointer;">
+                                    ⬆ Half A (.mp4) <span id="v36SlotHalfA">未上传</span>
+                                    <input type="file" accept="video/mp4" style="display:none;" onchange="uploadVideo36Mp4('half_a', this)" />
+                                </label>
+                                <label class="v36-flow-btn" id="v36LblHalfB" style="cursor:pointer;">
+                                    ⬆ Half B (.mp4) <span id="v36SlotHalfB">未上传</span>
+                                    <input type="file" accept="video/mp4" style="display:none;" onchange="uploadVideo36Mp4('half_b', this)" />
+                                </label>
+                                <label class="v36-flow-btn" id="v36LblSingle360" style="cursor:pointer;">
+                                    ⬆ 单段 360° (.mp4) <span id="v36SlotSingle360">未上传</span>
+                                    <input type="file" accept="video/mp4" style="display:none;" onchange="uploadVideo36Mp4('single_360', this)" />
+                                </label>
+                            </div>
+                        </div>
+                        <div class="v36-run-row">
+                            <button type="button" class="btn-restore" onclick="runVideo36Stage('prep')">1. Prep (备图+轮廓锁)</button>
+                            <button type="button" class="btn-restore" onclick="runVideo36Stage('video')">2. Video (生成视频)</button>
+                            <button type="button" class="btn-restore" onclick="runVideo36Stage('atlas')">3. Atlas (切片+枢轴锁)</button>
+                            <button type="button" class="btn-reslice" onclick="runVideo36Stage('all')">🚀 一键 All</button>
+                        </div>
+                    </div>
+                </details>
+
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <span style="font-size:12px; color:#8b949e;">实时执行日志 & 状态: <strong id="v36JobStatusText" style="color:#c9d1d9;">空闲</strong></span>
+                </div>
+                <pre id="v36LogBox" class="v36-log-box">等待选择操作阶段...</pre>
+            </div>
+        </div>
+    </dialog>
+
+    <!-- STUDIO_SURFACE_WEBGL_JS -->
+    <!-- STUDIO_APP_JS -->
+</body>
+</html>

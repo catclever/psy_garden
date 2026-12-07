@@ -24,7 +24,7 @@ var manifest_loaded_once: bool = false
 var _initial_garden_auto_seeded: bool = false
 
 const MAX_CONCURRENT_HTTP: int = 8
-const LAB_ASSET_VER: String = "047"
+const LAB_ASSET_VER: String = "072"
 var _http_pool: Array = []
 var _http_busy: Dictionary = {}
 var _http_queue: Array = []
@@ -63,6 +63,17 @@ var btn_toggle_xray: Button = null
 var color_red: Color = Color.WHITE
 var color_green: Color = Color.WHITE
 var color_blue: Color = Color.WHITE
+var hud_dye_mode: int = 0
+var hud_soul_glow: float = 0.0
+var hud_soul_glow_color: Color = Color(1.0, 0.88, 0.58, 1.0)
+var hud_mood_preset: String = "natural"
+var _syncing_color_ui: bool = false
+var cr_picker: ColorPickerButton = null
+var cg_picker: ColorPickerButton = null
+var cb_picker: ColorPickerButton = null
+var btn_dye_mode: Button = null
+var soul_glow_label: Label = null
+var soul_glow_slider: HSlider = null
 
 var fleet_status_label: Label = null
 var btn_toggle_footprints: Button = null
@@ -520,10 +531,97 @@ func add_plant(id: String, pos: Vector2):
 	update_plant_colors(p)
 	return p
 
+func _is_near_white(c: Color) -> bool:
+	return c.r >= 0.985 and c.g >= 0.985 and c.b >= 0.985
+
+func _apply_palette_dict_to_plant(p, palette_cfg: Dictionary, default_mode: int = 0):
+	if not is_instance_valid(p) or not p.has_method("set_slot_palette"):
+		return
+	var cols: Array = [Color.WHITE, Color.WHITE, Color.WHITE, Color.WHITE, Color.WHITE, Color.WHITE, Color.WHITE, Color.WHITE]
+	var strs: Array = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+	var mods: Array = [0, default_mode, default_mode, default_mode, default_mode, default_mode, default_mode, default_mode]
+
+	if palette_cfg.get("slot_colors") is Array:
+		var arr_c: Array = palette_cfg["slot_colors"]
+		var arr_s: Array = palette_cfg.get("slot_strengths", []) if palette_cfg.get("slot_strengths") is Array else []
+		var arr_m: Array = palette_cfg.get("slot_modes", []) if palette_cfg.get("slot_modes") is Array else []
+		for i in range(1, min(8, arr_c.size())):
+			var raw_c = arr_c[i]
+			var parsed_c: Color = raw_c if raw_c is Color else Color.from_string(str(raw_c), Color.WHITE)
+			cols[i] = parsed_c
+			if i < arr_s.size():
+				strs[i] = clampf(float(arr_s[i]), 0.0, 1.0)
+			else:
+				strs[i] = 0.0 if _is_near_white(parsed_c) else 1.0
+			if i < arr_m.size():
+				mods[i] = 1 if int(arr_m[i]) != 0 else 0
+
+	if palette_cfg.get("slots") is Dictionary:
+		var sdict: Dictionary = palette_cfg["slots"]
+		for k in sdict.keys():
+			var idx: int = int(k)
+			if idx <= 0 or idx >= 8:
+				continue
+			var entry = sdict[k]
+			if entry is Dictionary:
+				var c_str: String = str(entry.get("color", "#ffffff"))
+				var parsed_c: Color = Color.from_string(c_str, Color.WHITE)
+				cols[idx] = parsed_c
+				strs[idx] = clampf(float(entry.get("strength", 0.0 if _is_near_white(parsed_c) else 1.0)), 0.0, 1.0)
+				mods[idx] = 1 if int(entry.get("mode", default_mode)) != 0 else 0
+			elif entry is String:
+				var parsed_c: Color = Color.from_string(entry, Color.WHITE)
+				cols[idx] = parsed_c
+				strs[idx] = 0.0 if _is_near_white(parsed_c) else 1.0
+
+	p.has_custom_slot_palette = true
+	p.set_slot_palette(cols, strs, mods)
+
+func _apply_soul_glow_to_plant(p, glow_val):
+	if not is_instance_valid(p) or not p.has_method("set_soul_glow"):
+		return
+	p.has_custom_soul_glow = true
+	if glow_val is Dictionary:
+		var inten: float = float(glow_val.get("intensity", 0.0))
+		var col_raw = glow_val.get("color", "")
+		var gcol: Color = hud_soul_glow_color
+		if col_raw is Color:
+			gcol = col_raw
+		elif str(col_raw) != "":
+			gcol = Color.from_string(str(col_raw), hud_soul_glow_color)
+		p.set_soul_glow(inten, gcol)
+	elif glow_val is float or glow_val is int:
+		p.set_soul_glow(float(glow_val), hud_soul_glow_color)
+
+func _sync_surface_palette_from_hud(t):
+	if not is_instance_valid(t) or not t.has_surface_map:
+		return
+	if not t.has_custom_slot_palette:
+		var s_foliage: float = 0.0 if _is_near_white(color_green) else 1.0
+		var s_blossom: float = 0.0 if _is_near_white(color_red) else 1.0
+		var s_accent: float = 0.0 if _is_near_white(color_blue) else 1.0
+		if not _is_near_white(t.custom_tint_color) and s_foliage <= 0.01 and s_blossom <= 0.01 and s_accent <= 0.01:
+			var cols := [Color.WHITE, t.custom_tint_color, t.custom_tint_color, t.custom_tint_color, Color.WHITE, Color.WHITE, Color.WHITE, Color.WHITE]
+			var strs := [0.0, 0.75, 0.75, 0.75, 0.0, 0.0, 0.0, 0.0]
+			var mods := [0, hud_dye_mode, hud_dye_mode, hud_dye_mode, 0, 0, 0, 0]
+			t.set_slot_palette(cols, strs, mods)
+		else:
+			var cols := [Color.WHITE, color_green, color_red, color_blue, Color.WHITE, Color.WHITE, Color.WHITE, Color.WHITE]
+			var strs := [0.0, s_foliage, s_blossom, s_accent, 0.0, 0.0, 0.0, 0.0]
+			var mods := [0, hud_dye_mode, hud_dye_mode, hud_dye_mode, 0, 0, 0, 0]
+			t.set_slot_palette(cols, strs, mods)
+	if not t.has_custom_soul_glow:
+		t.set_soul_glow(hud_soul_glow, hud_soul_glow_color)
+
 func update_plant_colors(p=null):
 	var targets = [p] if p else active_plants
 	for t in targets:
 		if not is_instance_valid(t): continue
+		if t.has_surface_map:
+			if t.sprite_green and t.sprite_green.material:
+				(t.sprite_green.material as ShaderMaterial).set_shader_parameter("tint_color", Color.WHITE)
+			_sync_surface_palette_from_hud(t)
+			continue
 		if t.is_video_atlas:
 			if t.sprite_green and t.sprite_green.material:
 				(t.sprite_green.material as ShaderMaterial).set_shader_parameter("tint_color", t.custom_tint_color)
@@ -674,6 +772,14 @@ func spawn_manifest_plant(rec: Dictionary, pos: Vector2, target_h: float, root_w
 	p.golden_sentence = str(extra.get("golden_sentence", ""))
 	if extra.has("tint_hex") and str(extra.get("tint_hex", "")) != "":
 		p.custom_tint_color = Color.from_string(str(extra["tint_hex"]), Color.WHITE)
+	if extra.has("slot_palette") and extra["slot_palette"] is Dictionary:
+		_apply_palette_dict_to_plant(p, extra["slot_palette"], hud_dye_mode)
+	if extra.has("soul_glow"):
+		_apply_soul_glow_to_plant(p, extra["soul_glow"])
+	elif extra.has("soul_glow_intensity"):
+		var gc: Color = Color.from_string(str(extra.get("soul_glow_color", "")), hud_soul_glow_color)
+		p.has_custom_soul_glow = true
+		p.set_soul_glow(float(extra["soul_glow_intensity"]), gc)
 	p.skip_auto_load = true
 	p.desired_height_px = target_h
 	p.meta_root_width = root_w
@@ -757,6 +863,7 @@ func _attach_video36_to_plant(p, vmeta: Dictionary, raw_h: float, target_h: floa
 
 	var path_prefix: String = str(vmeta.get("path_prefix", "assets/turntable_lab/%s_video36" % p.plant_id))
 	var atlas_file: String = str(vmeta.get("atlas_file", "atlas_36.webp"))
+	var surf_file: String = str(vmeta.get("surface_atlas_file", "")).strip_edges()
 	var hf: int = int(vmeta.get("hframes", 6))
 	var vf: int = int(vmeta.get("vframes", 6))
 	var fc: int = int(vmeta.get("frame_count", 36))
@@ -779,6 +886,12 @@ func _attach_video36_to_plant(p, vmeta: Dictionary, raw_h: float, target_h: floa
 				p.set_perspective_scale(cur_proj["depth_scale"])
 			p.show_footprint_ring = footprints_visible
 			update_plant_colors(p)
+			if surf_file != "":
+				_load_layer_texture(path_prefix, surf_file, func(surf_tex: Texture2D):
+					if is_instance_valid(p) and my_gen_id == generation_id and surf_tex != null:
+						p.set_surface_map(surf_tex)
+						update_plant_colors(p)
+				)
 	)
 
 func _upgrade_active_plants_to_video36():
@@ -1112,17 +1225,99 @@ func _ready_ui():
 	vbox.move_child(orbit_row, cam_idx + 3)
 	vbox.move_child(orbit_slider, cam_idx + 4)
 
+	var colors_label = vbox.get_node_or_null("ColorsLabel")
+	if colors_label:
+		colors_label.text = "Colors (Slot 2/1/3, Wood Locked)"
+
 	var cr = $HUD/MarginContainer/VBoxContainer/ColorRed
 	var cg = $HUD/MarginContainer/VBoxContainer/ColorGreen
 	var cb = $HUD/MarginContainer/VBoxContainer/ColorBlue
+	cr_picker = cr
+	cg_picker = cg
+	cb_picker = cb
 
 	for col_picker in [cr, cg, cb]:
 		if col_picker:
-			col_picker.custom_minimum_size.y = 22
+			col_picker.custom_minimum_size.y = 18
 
-	cr.color_changed.connect(func(c): color_red = c; update_plant_colors())
-	cg.color_changed.connect(func(c): color_green = c; update_plant_colors())
-	cb.color_changed.connect(func(c): color_blue = c; update_plant_colors())
+	cr.color_changed.connect(func(c):
+		if _syncing_color_ui: return
+		color_red = c
+		for p in active_plants:
+			if is_instance_valid(p): p.has_custom_slot_palette = false
+		update_plant_colors()
+	)
+	cg.color_changed.connect(func(c):
+		if _syncing_color_ui: return
+		color_green = c
+		for p in active_plants:
+			if is_instance_valid(p): p.has_custom_slot_palette = false
+		update_plant_colors()
+	)
+	cb.color_changed.connect(func(c):
+		if _syncing_color_ui: return
+		color_blue = c
+		for p in active_plants:
+			if is_instance_valid(p): p.has_custom_slot_palette = false
+		update_plant_colors()
+	)
+
+	var mood_row := HBoxContainer.new()
+	mood_row.name = "MoodPresetRow"
+	vbox.add_child(mood_row)
+
+	var mood_defs: Array = [
+		["BtnMoodNatural", "Natural", "natural"],
+		["BtnMoodMoonlight", "Moonlight", "moonlight"],
+		["BtnMoodAutumn", "Autumn", "autumn"],
+		["BtnMoodDream", "Dream", "dream"]
+	]
+	for md in mood_defs:
+		var mb := Button.new()
+		mb.name = md[0]
+		mb.text = md[1]
+		mb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		mb.custom_minimum_size.y = 20
+		var preset_key: String = md[2]
+		mb.pressed.connect(func(): apply_mood_preset(preset_key))
+		mood_row.add_child(mb)
+
+	btn_dye_mode = Button.new()
+	btn_dye_mode.name = "BtnDyeMode"
+	btn_dye_mode.text = "Dye Mode: Mood Shift"
+	btn_dye_mode.custom_minimum_size.y = 20
+	btn_dye_mode.pressed.connect(_on_dye_mode_pressed)
+	vbox.add_child(btn_dye_mode)
+
+	soul_glow_label = Label.new()
+	soul_glow_label.name = "SoulGlowLabel"
+	soul_glow_label.text = "Soul Glow: 0.00"
+	vbox.add_child(soul_glow_label)
+
+	soul_glow_slider = HSlider.new()
+	soul_glow_slider.name = "SoulGlowSlider"
+	soul_glow_slider.min_value = 0.0
+	soul_glow_slider.max_value = 1.5
+	soul_glow_slider.step = 0.05
+	soul_glow_slider.value = 0.0
+	vbox.add_child(soul_glow_slider)
+
+	soul_glow_slider.value_changed.connect(func(v: float):
+		hud_soul_glow = clampf(v, 0.0, 1.5)
+		if soul_glow_label:
+			soul_glow_label.text = "Soul Glow: %.2f" % hud_soul_glow
+		if not _syncing_color_ui:
+			for p in active_plants:
+				if is_instance_valid(p):
+					p.has_custom_soul_glow = false
+			update_plant_colors()
+	)
+
+	var color_insert_idx: int = cb.get_index() + 1
+	vbox.move_child(mood_row, color_insert_idx)
+	vbox.move_child(btn_dye_mode, color_insert_idx + 1)
+	vbox.move_child(soul_glow_label, color_insert_idx + 2)
+	vbox.move_child(soul_glow_slider, color_insert_idx + 3)
 
 	$HUD/MarginContainer/VBoxContainer/BtnRandomLayout.pressed.connect(func():
 		if planting_species_id != "":
@@ -1493,6 +1688,7 @@ func _spawn_video_atlas_lab_plant(meta: Dictionary, c_pos: Vector2, target_h: fl
 
 	var path_prefix: String = str(meta.get("path_prefix", "assets/turntable_lab/plant_0000_video36"))
 	var atlas_file: String = str(meta.get("atlas_file", "atlas_36.webp"))
+	var surf_file: String = str(meta.get("surface_atlas_file", "")).strip_edges()
 	var hf: int = int(meta.get("hframes", 6))
 	var vf: int = int(meta.get("vframes", 6))
 	var fc: int = int(meta.get("frame_count", 36))
@@ -1513,6 +1709,12 @@ func _spawn_video_atlas_lab_plant(meta: Dictionary, c_pos: Vector2, target_h: fl
 			p.set_perspective_scale(cur_proj["depth_scale"])
 			p.show_footprint_ring = footprints_visible
 			update_plant_colors(p)
+			if surf_file != "":
+				_load_layer_texture(path_prefix, surf_file, func(surf_tex: Texture2D):
+					if is_instance_valid(p) and my_gen_id == generation_id and surf_tex != null:
+						p.set_surface_map(surf_tex)
+						update_plant_colors(p)
+				)
 	)
 	return p
 
@@ -1785,6 +1987,66 @@ func _spawn_turntable_lab_plant(sp: Dictionary, c_pos: Vector2, target_h: float,
 			)
 	return p
 
+func _on_dye_mode_pressed():
+	hud_dye_mode = 1 if hud_dye_mode == 0 else 0
+	if btn_dye_mode:
+		btn_dye_mode.text = "Dye Mode: Full Dye" if hud_dye_mode == 1 else "Dye Mode: Mood Shift"
+	for p in active_plants:
+		if is_instance_valid(p):
+			p.has_custom_slot_palette = false
+	update_plant_colors()
+
+func apply_mood_preset(preset_name: String):
+	var key: String = preset_name.strip_edges().to_lower()
+	hud_mood_preset = key
+	if key == "moonlight":
+		color_green = Color(0.42, 0.56, 0.78)
+		color_red = Color(0.80, 0.88, 1.00)
+		color_blue = Color(0.55, 0.92, 0.96)
+		hud_soul_glow = 0.45
+		hud_soul_glow_color = Color(0.68, 0.86, 1.00)
+	elif key == "autumn":
+		color_green = Color(0.86, 0.46, 0.18)
+		color_red = Color(0.88, 0.24, 0.20)
+		color_blue = Color(0.96, 0.74, 0.22)
+		hud_soul_glow = 0.15
+		hud_soul_glow_color = Color(1.00, 0.78, 0.42)
+	elif key == "dream":
+		color_green = Color(0.56, 0.42, 0.82)
+		color_red = Color(0.95, 0.52, 0.78)
+		color_blue = Color(0.48, 0.90, 0.86)
+		hud_soul_glow = 0.65
+		hud_soul_glow_color = Color(0.96, 0.74, 1.00)
+	else:
+		hud_mood_preset = "natural"
+		color_green = Color.WHITE
+		color_red = Color.WHITE
+		color_blue = Color.WHITE
+		hud_soul_glow = 0.0
+		hud_soul_glow_color = Color(1.0, 0.88, 0.58)
+		hud_dye_mode = 0
+
+	_syncing_color_ui = true
+	if cr_picker:
+		cr_picker.color = color_red
+	if cg_picker:
+		cg_picker.color = color_green
+	if cb_picker:
+		cb_picker.color = color_blue
+	if btn_dye_mode:
+		btn_dye_mode.text = "Dye Mode: Full Dye" if hud_dye_mode == 1 else "Dye Mode: Mood Shift"
+	if soul_glow_slider:
+		soul_glow_slider.value = hud_soul_glow
+	if soul_glow_label:
+		soul_glow_label.text = "Soul Glow: %.2f" % hud_soul_glow
+	_syncing_color_ui = false
+
+	for p in active_plants:
+		if is_instance_valid(p):
+			p.has_custom_slot_palette = false
+			p.has_custom_soul_glow = false
+	update_plant_colors()
+
 func _on_toggle_footprints_pressed():
 	footprints_visible = not footprints_visible
 	if btn_toggle_footprints:
@@ -1852,6 +2114,8 @@ func _build_plant_payload(p) -> Dictionary:
 		"botanical_height_m": bot_h,
 		"brief": str(ai.get("brief", "")) if ai is Dictionary else "",
 		"is_video36": p.is_video_atlas,
+		"has_surface_map": p.has_surface_map,
+		"soul_glow_intensity": round(p.soul_glow_intensity * 100.0) / 100.0,
 		"screen_x": round(p.global_position.x * 10.0) / 10.0,
 		"screen_y": round(p.global_position.y * 10.0) / 10.0,
 		"courtyard_x": round(p.courtyard_pos.x * 10.0) / 10.0,
@@ -2043,6 +2307,8 @@ func handle_bridge_command(cmd_json: String) -> Dictionary:
 		else:
 			set_weather_day()
 		return {"ok": true, "preset": preset}
+	elif cmd_type == "set_material_palette":
+		return _handle_set_material_palette(payload)
 	elif cmd_type == "get_state":
 		var mode_str: String = "regular"
 		if video_gallery_active:
@@ -2067,3 +2333,62 @@ func handle_bridge_command(cmd_json: String) -> Dictionary:
 		_emit_js_event("state_snapshot", snap)
 		return snap
 	return {"ok": false, "reason": "unknown_command", "type": cmd_type}
+
+func _handle_set_material_palette(payload: Dictionary) -> Dictionary:
+	var target_uid: String = str(payload.get("uid", "")).strip_edges()
+	var target_pid: String = str(payload.get("plant_id", "")).strip_edges()
+	var target_sel: bool = (str(payload.get("target", "")).strip_edges().to_lower() == "selected")
+
+	var applied_mood: bool = false
+	if payload.has("mood_preset") and target_uid == "" and target_pid == "" and not target_sel:
+		apply_mood_preset(str(payload["mood_preset"]))
+		applied_mood = true
+
+	var targets: Array = []
+	if target_sel:
+		if is_instance_valid(selected_plant):
+			targets.append(selected_plant)
+	elif target_uid != "":
+		for p in active_plants:
+			if is_instance_valid(p) and p.plant_uid == target_uid:
+				targets.append(p)
+	elif target_pid != "":
+		for p in active_plants:
+			if is_instance_valid(p) and p.plant_id == target_pid:
+				targets.append(p)
+	else:
+		for p in active_plants:
+			if is_instance_valid(p):
+				targets.append(p)
+
+	var default_mode: int = 1 if int(payload.get("dye_mode", hud_dye_mode)) != 0 else 0
+	var has_palette_data: bool = payload.has("slot_colors") or payload.has("slots")
+	var updated_count: int = 0
+
+	for t in targets:
+		var touched: bool = false
+		if has_palette_data:
+			_apply_palette_dict_to_plant(t, payload, default_mode)
+			touched = true
+		if payload.has("soul_glow"):
+			_apply_soul_glow_to_plant(t, payload["soul_glow"])
+			touched = true
+		elif payload.has("soul_glow_intensity"):
+			var gc: Color = Color.from_string(str(payload.get("soul_glow_color", "")), hud_soul_glow_color)
+			t.has_custom_soul_glow = true
+			t.set_soul_glow(float(payload["soul_glow_intensity"]), gc)
+			touched = true
+		if payload.has("lantern_optical_strength") and t.has_method("set_lantern_optical_strength"):
+			t.set_lantern_optical_strength(float(payload["lantern_optical_strength"]))
+			touched = true
+		if touched or applied_mood:
+			updated_count += 1
+
+	var res := {
+		"ok": true,
+		"updated_count": updated_count,
+		"mood_preset": hud_mood_preset,
+		"dye_mode": default_mode,
+	}
+	_emit_js_event("material_palette_updated", res)
+	return res

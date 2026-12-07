@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 from scipy import ndimage
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -34,9 +34,16 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from build_video_turntable_atlas import (
+    _compute_segment_sharpness,
+    _estimate_horizontal_flow_step,
+    _mask_16x9_corner_watermark,
     _split_rgba_hue_layers,
     build_video_atlas,
+    compute_foliage_lab_stats,
+    compute_motion_profile,
     detect_turntable_frame_root,
+    extract_foliage_pigment_mask,
+    harmonize_foliage_rgba_to_stats,
     key_white_background_rgba,
 )
 from generate_video_turntable import (
@@ -128,10 +135,14 @@ def _resolve_front_source(plant_id: str, rec: dict, override: Path | None) -> Pa
     if override is not None:
         return override
     if CANDIDATES_PROCESSED_DIR.exists():
-        grounded = sorted(CANDIDATES_PROCESSED_DIR.glob(f"*{plant_id}*grounded*"))
-        if grounded:
-            return grounded[0]
-        matches = sorted(p for p in CANDIDATES_PROCESSED_DIR.glob(f"*{plant_id}*") if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"))
+        for pattern in (f"*{plant_id}*v31_3d*", f"*{plant_id}*3d_v*", f"*{plant_id}*grounded*"):
+            matched = sorted(CANDIDATES_PROCESSED_DIR.glob(pattern))
+            if matched:
+                return matched[0]
+        matches = sorted(
+            p for p in CANDIDATES_PROCESSED_DIR.glob(f"*{plant_id}*")
+            if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+        )
         if matches:
             return matches[0]
     return None
@@ -302,7 +313,10 @@ def _calibrate_and_align_16x9(
 
 
 def _detect_auto_key_mode(rgba_img: Image.Image) -> tuple[str, float]:
-    arr = np.array(rgba_img.convert("RGBA"), dtype=np.uint8)
+    rgba_in = rgba_img.convert("RGBA")
+    white_bg = Image.new("RGB", rgba_in.size, (255, 255, 255))
+    white_bg.paste(rgba_in, (0, 0), rgba_in)
+    arr = key_white_background_rgba(np.array(white_bg, dtype=np.uint8), key_mode="strict_pockets")
     opaque = arr[:, :, 3] >= 200
     n_op = int(opaque.sum())
     if n_op == 0:
@@ -350,26 +364,76 @@ def _compute_mirror_iou(img_a_path: Path, img_b_path: Path) -> float:
     return round(float((ma & mb_flip).sum()) / union, 4)
 
 
+def _create_image_interaction_with_retry(
+    client,
+    model: str,
+    prompt: str,
+    b64_images: list[str] | str,
+    img_timeout: int,
+    max_attempts: int = 2,
+):
+    imgs = [b64_images] if isinstance(b64_images, str) else list(b64_images)
+    inputs = [{"type": "text", "text": prompt}] + [
+        {"type": "image", "data": b64, "mime_type": "image/png"} for b64 in imgs
+    ]
+    last_err = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return client.interactions.create(
+                api_version="v1beta",
+                model=model,
+                input=inputs,
+                timeout=float(img_timeout),
+            )
+        except Exception as exc:
+            last_err = exc
+            if attempt < max_attempts and "timeout" in str(exc).lower():
+                print(f"[image retry] Transient timeout ({attempt}/{max_attempts}); retrying in 3s...")
+                time.sleep(3.0)
+                continue
+            raise
+    raise last_err
+
+
+def _make_relit_mirrored_guide(front_sq_path: Path, out_guide_path: Path) -> None:
+    """Horizontally mirror front_sq_path while preserving the original macro left-to-right studio lighting."""
+    orig = np.array(Image.open(front_sq_path).convert("RGB"), dtype=np.float32)
+    flip = orig[:, ::-1, :].copy()
+    fg_orig = (255.0 - orig.min(axis=2)) > 35.0
+    fg_flip = fg_orig[:, ::-1]
+
+    w_o = fg_orig.astype(np.float32)
+    num_o = ndimage.gaussian_filter(orig * w_o[:, :, None], sigma=(55, 55, 0))
+    den_o = np.maximum(ndimage.gaussian_filter(w_o, sigma=55), 1e-3)[:, :, None]
+    env_orig = num_o / den_o
+    env_flip = env_orig[:, ::-1, :]
+
+    foliage = fg_flip & (flip.max(axis=2) >= 85.0)
+    gain = np.clip(env_orig / np.maximum(env_flip, 30.0), 0.55, 1.75)
+    relit = flip.copy()
+    relit[foliage] = np.clip(flip[foliage] * (0.12 + 0.88 * gain[foliage]), 0.0, 250.0)
+    Image.fromarray(relit.astype(np.uint8), mode="RGB").save(out_guide_path)
+
+
 def _synthesize_rear_image(front_sq_path: Path, out_raw_path: Path, species_desc: str, model: str, timeout: int) -> None:
     _ensure_api_key_silently()
     from google import genai
     from google.genai import types
 
     flipped_path = front_sq_path.with_name(front_sq_path.stem + "_flipped.png")
-    Image.open(front_sq_path).transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(flipped_path)
-    b64_img = base64.b64encode(flipped_path.read_bytes()).decode("utf-8")
+    _make_relit_mirrored_guide(front_sq_path, flipped_path)
+    b64_guide = base64.b64encode(flipped_path.read_bytes()).decode("utf-8")
     prompt = (
-        f"This image is the horizontally-mirrored silhouette of a {species_desc} botanical illustration. "
-        "STRICT PIXEL-SILHOUETTE LOCK: Paint 100% strictly inside the exact outer pixel contour of this "
-        "horizontally-mirrored plant image. Do NOT expand, shrink, shift, re-center, add, or remove any outer "
-        "branch, leaf tip, or flower silhouette—keep the exact same crown width, height, and bottom-center root "
-        "position while ONLY repainting the interior surfaces into the true 180-degree REAR view seen from directly "
-        "behind the plant (reversing front-to-back depth occlusion so rear branches/stems pass in front, and turning "
-        "forward-facing blossoms/leaves so we see green calyxes, sepals, leaf undersides, and rear petal faces). "
-        "Keep exact hand-drawn botanical watercolor brushwork and fine dark ink outlines isolated on pure solid "
-        "#FFFFFF white background, with zero floor shadow, zero soil line, zero pot, zero grid, and zero text."
+        f"This image is the studio-relit horizontally-mirrored silhouette guide for the 180-degree rear view of a {species_desc} "
+        "botanical illustration. STRICT PIXEL-SILHOUETTE & LIGHTING LOCK: Paint 100% strictly inside the exact outer pixel contour "
+        "of this plant image—do NOT expand, shrink, shift, re-center, add, or remove any outer branch, leaf tip, or flower silhouette, "
+        "and KEEP this exact left-to-right studio illumination gradient (sunlit highlights on the same side and shaded tones on the "
+        "same side as shown in this guide). Only repaint the interior branch/leaf occlusion into the true 180-degree REAR view seen "
+        "from behind the plant (reversing front-to-back depth occlusion so rear branches/stems pass in front, showing leaf undersides, "
+        "calyxes, sepals, and rear petal faces). Keep exact hand-drawn botanical watercolor brushwork and fine dark ink outlines "
+        "isolated on pure solid #FFFFFF white background, with zero floor shadow, zero soil line, zero pot, zero grid, and zero text."
     )
-    img_timeout = min(int(timeout), 120)
+    img_timeout = min(max(int(timeout), 180), 240)
     client = genai.Client(
         http_options=types.HttpOptions(
             api_version="v1beta",
@@ -377,19 +441,18 @@ def _synthesize_rear_image(front_sq_path: Path, out_raw_path: Path, species_desc
             retry_options=types.HttpRetryOptions(attempts=1),
         )
     )
-    print(f"Synthesizing 180-deg rear view from mirrored input with '{model}'...")
-    interaction = client.interactions.create(
-        api_version="v1beta",
-        model=model,
-        input=[
-            {"type": "text", "text": prompt},
-            {"type": "image", "data": b64_img, "mime_type": "image/png"},
-        ],
-        timeout=float(img_timeout),
-    )
+    print(f"Synthesizing light-consistent 180-deg rear view from relit mirrored guide with '{model}'...")
+    interaction = _create_image_interaction_with_retry(client, model, prompt, b64_guide, img_timeout)
     img_bytes = _extract_output_image_bytes(interaction, client)
     out_raw_path.write_bytes(img_bytes)
     print(f"Saved raw synthesized 180-deg rear image -> {out_raw_path} ({len(img_bytes)} bytes)")
+
+
+def _measure_fg_width_px(rgb_path: Path) -> int:
+    arr = np.array(Image.open(rgb_path).convert("RGB"), dtype=np.uint8)
+    mask = (255 - arr.min(axis=2)) > 45
+    xs = np.where(mask.sum(axis=0) >= 3)[0]
+    return int(xs.max() - xs.min() + 1) if len(xs) else 0
 
 
 def _synthesize_side_image(
@@ -404,7 +467,7 @@ def _synthesize_side_image(
     from google import genai
     from google.genai import types
 
-    img_timeout = min(int(timeout), 120)
+    img_timeout = min(max(int(timeout), 180), 240)
     client = genai.Client(
         http_options=types.HttpOptions(
             api_version="v1beta",
@@ -419,10 +482,12 @@ def _synthesize_side_image(
         b64_img = base64.b64encode(flipped_path.read_bytes()).decode("utf-8")
         prompt = (
             f"This image is the horizontally-mirrored silhouette of the 90-degree right-side view of this exact {species_desc} plant. "
-            "Repaint it into the true 270-degree LEFT-SIDE view seen from the exact opposite side of the plant, keeping this "
-            "exact mirrored silhouette, bottom-center trunk/stem base, branch layout, crown spread, and height. "
-            "Reverse front-to-back depth occlusion so branches, leaves, and blossoms that were farther away now pass in front, "
-            "and show accurate botanical details (bark, leaf veins/undersides, blossoms, buds) consistent with the plant. "
+            "STRICT PIXEL-SILHOUETTE LOCK: Paint 100% strictly inside the exact outer pixel contour of this "
+            "horizontally-mirrored plant image. Do NOT narrow, shrink, shift, or re-center any outer branch, leaf tip, "
+            "or flower silhouette—keep the exact mirrored crown width, height, and bottom-center trunk/stem base while "
+            "repainting the interior surfaces into the true 270-degree LEFT-SIDE view seen from the exact opposite side "
+            "(reversing front-to-back depth occlusion so branches, leaves, and blossoms that were farther away now pass "
+            "in front, showing accurate bark, leaf undersides, sepals, and side/rear petal faces). "
             "Keep exact hand-drawn botanical watercolor brushwork and fine dark ink outlines isolated on pure solid #FFFFFF white "
             "background, with zero floor shadow, zero soil line, zero pot, zero grid, and zero text."
         )
@@ -430,25 +495,22 @@ def _synthesize_side_image(
     else:
         b64_img = base64.b64encode(src_sq_path.read_bytes()).decode("utf-8")
         prompt = (
-            f"This is the 0-degree front view of a full-volume three-dimensional {species_desc} plant illustration. "
-            "Draw the exact same individual plant rotated 90 degrees clockwise when viewed from above, seen straight-on from its "
-            "90-degree RIGHT-SIDE profile. Keep the exact same species, trunk/stem thickness, exact total height, bottom-center root/stem "
-            "anchor, foliage density, flower count, and hand-drawn botanical watercolor brushwork with fine dark ink outlines. "
-            "Show a full, lush, natural 3D botanical side profile (~65% to 90% as wide as the front crown, with branches and leaves "
-            "projecting toward both viewer-left and viewer-right in realistic 3D depth—NOT a thin flattened 2D card). Isolate cleanly on a "
-            "pure solid #FFFFFF white background, with zero floor shadow, zero soil line, zero pot, zero grid, and zero text."
+            f"This is the 0-degree front view of a full-volume three-dimensional {species_desc} botanical specimen "
+            "seen from a gentle 15-degree elevated three-quarter studio perspective. "
+            "Draw the exact same individual plant rotated 90 degrees clockwise when viewed from above, seen from its "
+            "90-degree RIGHT-SIDE view at the exact same 15-degree elevated camera angle. "
+            "Maintain a plump, rounded, spherical/ovoid 3D canopy silhouette that is 80% to 98% as wide as the 0-degree "
+            "front view—with lush foreground branches, leaves, and blossoms pointing directly toward the viewer in front "
+            "of the central trunk, deep background branches behind the trunk, and rich lateral branches extending wide to "
+            "both viewer-left and viewer-right (STRICTLY NEVER draw a narrow, compressed, or flat 2D side profile). "
+            "Keep the exact same species, trunk/stem thickness, exact total height, bottom-center root/stem anchor, "
+            "foliage density, flower count, and hand-drawn botanical watercolor brushwork with fine dark ink outlines. "
+            "Isolate cleanly on a pure solid #FFFFFF white background, with zero floor shadow, zero soil line, zero pot, "
+            "zero grid, and zero text."
         )
         print(f"Synthesizing 90-deg right-side view from front input with '{model}'...")
 
-    interaction = client.interactions.create(
-        api_version="v1beta",
-        model=model,
-        input=[
-            {"type": "text", "text": prompt},
-            {"type": "image", "data": b64_img, "mime_type": "image/png"},
-        ],
-        timeout=float(img_timeout),
-    )
+    interaction = _create_image_interaction_with_retry(client, model, prompt, b64_img, img_timeout)
     img_bytes = _extract_output_image_bytes(interaction, client)
     out_raw_path.write_bytes(img_bytes)
     print(f"Saved raw synthesized {angle_deg}-deg side image -> {out_raw_path} ({len(img_bytes)} bytes)")
@@ -489,6 +551,22 @@ def _make_4views_comparison_jpg(view_paths: list[Path], titles: list[str], out_j
     panel.save(out_jpg, quality=92)
 
 
+def _build_quarter_prompt_text(species_desc: str, start_desc: str, end_desc: str, mid_motion: str) -> str:
+    return (
+        f"One single continuous unbroken locked-camera 90-degree 3D studio turntable quarter-turn animation of this exact "
+        f"full-volume three-dimensional {species_desc} plant (rendered in crisp botanical watercolor and fine dark ink line art) "
+        "on a pure solid #FFFFFF seamless white background, with ZERO cuts, ZERO jump cuts, ZERO cross-dissolves, and ZERO pauses. "
+        f"Use the first image ({start_desc}) as the exact starting frame and the second image ({end_desc}) as the exact final frame. "
+        "Right from the very first frame, smoothly rotate the entire 3D plant clockwise when viewed from above at a steady uniform "
+        f"angular velocity (30 degrees per second, moving visible front branches steadily from right to left across the central trunk) "
+        f"around its fixed bottom-center trunk or stem axis—{mid_motion}—until arriving cleanly at the exact {end_desc} on the final frame. "
+        "Maintain full plump 3D spherical branch and foliage volume in parallax across every frame (NEVER flatten into a 2D cardboard "
+        "cutout, fade, morph-dissolve, stall, or reverse direction). Locked static tripod camera, zero camera pan, zero zoom, zero floor "
+        "shadows, zero turntable pedestal, completely rigid foliage with zero wind sway, exact hand-drawn botanical watercolor and fine "
+        "dark ink outline style on every frame. Silent video."
+    )
+
+
 def build_flow_prompts(prep_meta: dict) -> dict[str, str]:
     """Build Google Flow / Omni Start-End video prompts tailored to a prepped plant."""
     pid = str(prep_meta.get("plant_id") or "")
@@ -501,47 +579,99 @@ def build_flow_prompts(prep_meta: dict) -> dict[str, str]:
         f"One single continuous unbroken locked-camera 180-degree 3D studio turntable half-turn animation of this full-volume "
         f"three-dimensional {species_desc} plant (rendered in crisp botanical watercolor and fine dark ink line art) on a pure "
         "solid #FFFFFF seamless white background, with ZERO cuts, ZERO jump cuts, ZERO cross-dissolves, and ZERO pauses. "
-        "Treat the plant as a solid, deeply three-dimensional radial specimen whose branches, leaves, and blossoms extend outward "
+        "Treat the plant as a solid, deeply three-dimensional spherical specimen whose branches, leaves, and blossoms extend outward "
         "in all 360 horizontal directions around its central stem—NOT a flat 2D paper cutout or cardboard sheet. Use the first "
         "image (0-degree front view) as the starting frame and the second image (180-degree rear view) as the final frame. "
-        "Right from the very first frame, smoothly rotate the entire 3D plant clockwise when viewed from above at a steady "
-        "constant angular velocity around its fixed bottom-center trunk or stem axis until arriving "
-        "cleanly at the exact 180-degree rear view on the final frame. As it rotates through its 90-degree right-side profile "
-        "at mid-clip, branches and foliage sweep out in rich 3D parallax toward and away from the camera, maintaining a wide, "
-        "full, lush 3D rounded crown silhouette (about 65% to 90% as wide as the front view)—NEVER flatten, thin out, or turn "
-        "edge-on like a thin 2D flat plane. Rigid 3D physical rotation only: never fade, morph-dissolve, or cut. Locked static "
-        "tripod camera, zero camera pan, zero zoom, zero floor shadows, zero turntable pedestal, completely rigid foliage with "
-        "zero wind sway, exact botanical watercolor and fine dark ink outline style on every frame. Silent video."
+        "The camera is bolted completely stationary—NEVER orbit the camera. Right from the very first frame, smoothly rotate the "
+        "3D plant itself clockwise when viewed from above at a steady constant angular velocity around its fixed bottom-center trunk "
+        "axis so that ALL near-side foreground branches and leaves in front of the trunk sweep continuously from viewer-RIGHT to "
+        "viewer-LEFT across the screen (bringing the right-hand branches of the 0-degree view forward across the front center, while "
+        "the left-hand branches recede behind the trunk from left to right) until arriving cleanly at the exact 180-degree rear view "
+        "on the final frame. Maintain a plump, wide, lush 3D rounded crown silhouette (80% to 95% as wide as the front view) at mid-clip—"
+        "NEVER flatten, thin out, reverse direction, or cross-dissolve. Rigid 3D physical rotation only, zero camera pan, zero zoom, "
+        "zero floor shadows, zero turntable pedestal, zero wind sway, exact botanical watercolor and fine dark ink outline style on "
+        "every frame. Silent video."
     )
     half_b = (
         f"One single continuous unbroken locked-camera 180-degree 3D studio turntable continuation half-turn animation of this "
         f"full-volume three-dimensional {species_desc} plant (rendered in crisp botanical watercolor and fine dark ink line art) "
         "on a pure solid #FFFFFF seamless white background, with ZERO cuts, ZERO jump cuts, ZERO cross-dissolves, and ZERO "
-        "pauses. Treat the plant as a solid, deeply three-dimensional radial specimen whose branches, leaves, and blossoms extend "
+        "pauses. Treat the plant as a solid, deeply three-dimensional spherical specimen whose branches, leaves, and blossoms extend "
         "outward in all 360 horizontal directions around its central stem—NOT a flat 2D paper cutout or cardboard sheet. Use the "
         "first image (180-degree rear view) as the starting frame and the second image (0-degree front view) as the final frame. "
-        "Right from the very first frame, continue rotating in the exact same clockwise direction when viewed from above at a "
-        "steady constant angular velocity around its fixed bottom-center trunk or stem axis until "
-        "arriving cleanly at the exact 0-degree front view on the final frame. As it rotates through its 270-degree left-side "
-        "profile at mid-clip, branches and foliage sweep out in rich 3D parallax toward and away from the camera, maintaining a "
-        "wide, full, lush 3D rounded crown silhouette (about 65% to 90% as wide as the front view)—NEVER flatten, thin out, or "
-        "turn edge-on like a thin 2D flat plane, and NEVER reverse direction or bounce back. Rigid 3D physical continuation "
-        "only: never fade, morph-dissolve, or cut. Locked static tripod camera, zero camera pan, zero zoom, zero floor shadows, "
-        "zero turntable pedestal, completely rigid foliage with zero wind sway, exact botanical watercolor and fine dark ink "
-        "outline style on every frame. Silent video."
+        "The camera is bolted completely stationary—NEVER orbit the camera. Right from the very first frame, continue rotating the "
+        "3D plant in the exact same clockwise direction when viewed from above at a steady constant angular velocity around its fixed "
+        "bottom-center trunk axis so that ALL near-side foreground branches and leaves in front of the trunk sweep continuously from "
+        "viewer-RIGHT to viewer-LEFT across the screen (bringing the right-hand branches of the 180-degree view forward across the "
+        "front center, while left-hand branches pass behind the trunk from left to right) until arriving cleanly at the exact 0-degree "
+        "front view on the final frame. Maintain a plump, wide, lush 3D rounded crown silhouette (80% to 95% as wide as the front view) "
+        "at mid-clip—NEVER flatten, thin out, reverse direction, bounce back, or cross-dissolve. Rigid 3D physical continuation only, "
+        "zero camera pan, zero zoom, zero floor shadows, zero turntable pedestal, zero wind sway, exact botanical watercolor and fine "
+        "dark ink outline style on every frame. Silent video."
     )
     single_360 = (
         f"One single continuous unbroken locked-camera 360-degree full revolution studio turntable animation of this full-volume "
         f"three-dimensional {species_desc} plant (rendered in crisp botanical watercolor and fine dark ink line art) on a pure "
         "solid #FFFFFF seamless white background, with ZERO cuts, ZERO jump cuts, ZERO cross-dissolves, and ZERO pauses. "
-        "Use the provided 0-degree front view as both the exact starting frame and exact final loop frame. Right from the very "
-        "first frame, smoothly rotate the entire 3D plant clockwise when viewed from above at a steady uniform angular velocity "
-        "around its fixed bottom-center trunk or stem axis, completing one full 360-degree revolution through the 90-degree right "
-        "profile, 180-degree rear view, and 270-degree left profile before returning seamlessly to the exact 0-degree front view "
-        "on the final frame—NEVER reverse direction, bounce back, flatten into a 2D card, or sway in wind. Locked static tripod "
+        "Treat the plant as a solid, deeply three-dimensional radial specimen whose branches, leaves, and blossoms extend outward "
+        "in all 360 horizontal directions (maintaining about 65% to 90% crown width at both 90-degree and 270-degree side profiles)—"
+        "NOT a flat 2D paper cutout. Use the provided 0-degree front view as both the exact starting frame and exact final loop frame. "
+        "Right from the very first frame, smoothly rotate the entire 3D plant clockwise when viewed from above at a steady uniform angular velocity "
+        "around its fixed bottom-center trunk or stem axis, passing clearly through the full 180-degree rear view at the midpoint of the clip "
+        "(showing the back side of the canopy and branches facing away from the viewer) as well as the 90-degree right and 270-degree left profiles "
+        "before continuing in the exact same clockwise direction back to the exact 0-degree front view on the final frame—"
+        "NEVER reverse direction, bounce back, flatten into a 2D card, or sway in wind. Locked static tripod "
         "camera, zero pan, zero zoom, zero floor shadows, zero turntable pedestal, pure solid #FFFFFF background. Silent video."
     )
-    return {"half_a": half_a, "half_b": half_b, "single_360": single_360}
+    q0 = _build_quarter_prompt_text(
+        species_desc,
+        "0-degree front view",
+        "90-degree right-side view",
+        "turning through a lush, full-volume 3D front-right three-quarter view as right-side branches swing smoothly toward the camera",
+    )
+    q1 = _build_quarter_prompt_text(
+        species_desc,
+        "90-degree right-side view",
+        "180-degree rear view",
+        "turning through a lush, full-volume 3D rear-right three-quarter view as back branches and foliage undersides swing smoothly into view",
+    )
+    q2 = _build_quarter_prompt_text(
+        species_desc,
+        "180-degree rear view",
+        "270-degree left-side view",
+        "turning through a lush, full-volume 3D rear-left three-quarter view as left-side branches swing smoothly toward the camera",
+    )
+    q3 = _build_quarter_prompt_text(
+        species_desc,
+        "270-degree left-side view",
+        "0-degree front view",
+        "turning through a lush, full-volume 3D front-left three-quarter view as front branches and blossoms swing smoothly back into view",
+    )
+    openloop_360 = (
+        f"One single continuous unbroken locked-camera 3D studio turntable animation of this exact full-volume "
+        f"three-dimensional {species_desc} plant (rendered in crisp botanical watercolor and fine dark ink line art) on a pure "
+        "solid #FFFFFF seamless white background, with ZERO cuts, ZERO jump cuts, ZERO cross-dissolves, and ZERO pauses. "
+        "Use this image as the exact starting frame (0-degree front view). The camera is bolted completely stationary—NEVER orbit, "
+        "pan, or zoom the camera. Right from the very first frame, smoothly and continuously rotate the entire 3D plant clockwise "
+        "when viewed from above at a steady uniform angular velocity (45 degrees per second) around its fixed bottom-center trunk "
+        "or stem axis: all near-side foreground branches and leaves in front of the trunk sweep continuously from viewer-RIGHT to "
+        "viewer-LEFT across the screen, while far-side branches pass in 3D parallax from left to right behind the trunk. Pass "
+        "smoothly through the 90-degree right-side view, the true 180-degree rear view (where dense rear foliage naturally wraps "
+        "behind and occludes the front trunk fork), and the 270-degree left-side view while maintaining a plump, rounded 3D "
+        "spherical crown silhouette (80% to 95% as wide as the front view) and crisp ink outlines on every frame—NEVER reverse "
+        "direction, oscillate, cross-dissolve, flatten into a 2D card, or sway in wind. Pure solid #FFFFFF background, zero floor "
+        "shadows, zero turntable pedestal. Silent video."
+    )
+    return {
+        "half_a": half_a,
+        "half_b": half_b,
+        "single_360": single_360,
+        "openloop_360": openloop_360,
+        "q0": q0,
+        "q1": q1,
+        "q2": q2,
+        "q3": q3,
+    }
 
 
 def write_flow_prompt_files(prep_meta: dict, run_dir: Path) -> dict:
@@ -566,6 +696,18 @@ def write_flow_prompt_files(prep_meta: dict, run_dir: Path) -> dict:
         "",
         "[3] Single 360 Loop Test (Start=000_front.png, Optional End=000_front.png)",
         prompts["single_360"],
+        "",
+        "[4] Quarter Q0 (000_front.png -> 090_right.png)",
+        prompts["q0"],
+        "",
+        "[5] Quarter Q1 (090_right.png -> 180_rear.png)",
+        prompts["q1"],
+        "",
+        "[6] Quarter Q2 (180_rear.png -> 270_left.png)",
+        prompts["q2"],
+        "",
+        "[7] Quarter Q3 (270_left.png -> 000_front.png)",
+        prompts["q3"],
         "",
     ]
     txt_path.write_text("\n".join(lines), encoding="utf-8")
@@ -603,6 +745,8 @@ def export_flow_bundle(
         copy_map.append((run_dir / "ref_090.png", bundle_dir / "090_right.png"))
     if (run_dir / "ref_270.png").exists():
         copy_map.append((run_dir / "ref_270.png", bundle_dir / "270_left.png"))
+    if (run_dir / "ref_4views_check.jpg").exists():
+        copy_map.append((run_dir / "ref_4views_check.jpg", bundle_dir / "check_4views.jpg"))
     for src, dst in copy_map:
         if src.exists():
             shutil.copy2(src, dst)
@@ -638,6 +782,38 @@ def run_prep_stage(args: argparse.Namespace, rec: dict, run_dir: Path) -> dict:
     frame0, sq0, anchor0 = _calibrate_and_align_16x9(front_rgba, target_crown_h=540.0, plant_type=ptype)
     frame0.save(ref_000_path)
     sq0.save(ref_000_sq_path)
+
+    if args.mode in ("single360", "openloop"):
+        prep_meta = {
+            "plant_id": args.plant_id,
+            "mode": args.mode,
+            "display_name": zh,
+            "label_ascii": label_ascii,
+            "scientific_name": sci,
+            "plant_type": ptype,
+            "front_source": src_desc,
+            "front_bg": detected_bg,
+            "back_source": None,
+            "back_bg": None,
+            "front_anchor_uv": anchor0,
+            "back_anchor_uv": None,
+            "mirror_silhouette_iou": None,
+            "bright_white_fg_ratio": bright_ratio,
+            "resolved_key_mode": resolved_key_mode,
+            "root_width": float(rec.get("root_width") or 22.0),
+            "gallery_height_px": _pick_gallery_height(rec),
+            "ref_000": str(ref_000_path),
+            "ref_180": None,
+            "check_jpg": None,
+            "qc_status": "PASS",
+        }
+        prompt_info = write_flow_prompt_files(prep_meta, run_dir)
+        prep_meta["flow_prompts_json"] = prompt_info["flow_prompts_json"]
+        prep_meta["flow_prompts_txt"] = prompt_info["flow_prompts_txt"]
+
+        (run_dir / "prep_meta.json").write_text(json.dumps(prep_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps(prep_meta, ensure_ascii=False, indent=2))
+        return prep_meta
 
     ref_180_raw = run_dir / "ref_180_raw.png"
     if args.back_image is not None:
@@ -697,7 +873,9 @@ def run_prep_stage(args: argparse.Namespace, rec: dict, run_dir: Path) -> dict:
     }
 
     if args.mode == "4quarter":
+        front_w = _measure_fg_width_px(ref_000_path)
         ref_090_raw = run_dir / "ref_090_raw.png"
+        generated_090 = False
         if args.right_image is not None:
             if not args.right_image.exists():
                 raise FileNotFoundError(f"Right-side image not found: {args.right_image}")
@@ -706,6 +884,7 @@ def run_prep_stage(args: argparse.Namespace, rec: dict, run_dir: Path) -> dict:
         elif (not ref_090_raw.exists()) or args.force:
             _synthesize_side_image(ref_000_sq_path, ref_090_raw, species_desc, 90, args.image_model, args.timeout)
             right_source = f"generated:{args.image_model}"
+            generated_090 = True
         else:
             right_source = f"cached:{ref_090_raw}"
 
@@ -716,13 +895,43 @@ def run_prep_stage(args: argparse.Namespace, rec: dict, run_dir: Path) -> dict:
         frame90.save(ref_090_path)
         sq90.save(ref_090_sq_path)
 
+        right_w = _measure_fg_width_px(ref_090_path)
+        right_width_ratio = round(right_w / max(front_w, 1), 3)
+        min_side_ratio = 0.68
+        if generated_090 and right_width_ratio < min_side_ratio:
+            print(
+                f"[4quarter prep RETRY] {args.plant_id} 90-deg side view too narrow "
+                f"(width_ratio={right_width_ratio:.3f} < {min_side_ratio}); retrying once..."
+            )
+            retry_raw = run_dir / "ref_090_retry_raw.png"
+            retry_16x9 = run_dir / "ref_090_retry.png"
+            retry_sq = run_dir / "ref_090_retry_sq.png"
+            _synthesize_side_image(ref_000_sq_path, retry_raw, species_desc, 90, args.image_model, args.timeout)
+            r_rgba, r_bg = _extract_clean_rgba(Image.open(retry_raw), white_key_mode="border_only")
+            r_frame90, r_sq90, r_anchor90 = _calibrate_and_align_16x9(r_rgba, target_crown_h=540.0, plant_type=ptype)
+            r_frame90.save(retry_16x9)
+            r_sq90.save(retry_sq)
+            r_w = _measure_fg_width_px(retry_16x9)
+            r_ratio = round(r_w / max(front_w, 1), 3)
+            if r_ratio >= right_width_ratio:
+                shutil.move(str(retry_raw), str(ref_090_raw))
+                shutil.move(str(retry_16x9), str(ref_090_path))
+                shutil.move(str(retry_sq), str(ref_090_sq_path))
+                right_bg, anchor90, right_w, right_width_ratio = r_bg, r_anchor90, r_w, r_ratio
+                right_source = f"generated_retry:{args.image_model}"
+                print(f"[4quarter prep RETRY] Adopted wider 90-deg retry (width_ratio={right_width_ratio:.3f})")
+            else:
+                for p_tmp in (retry_raw, retry_16x9, retry_sq):
+                    p_tmp.unlink(missing_ok=True)
+                print(f"[4quarter prep RETRY] Kept attempt 1 (width_ratio={right_width_ratio:.3f} > retry {r_ratio:.3f})")
+
         ref_270_raw = run_dir / "ref_270_raw.png"
         if args.left_image is not None:
             if not args.left_image.exists():
                 raise FileNotFoundError(f"Left-side image not found: {args.left_image}")
             Image.open(args.left_image).save(ref_270_raw)
             left_source = str(args.left_image)
-        elif (not ref_270_raw.exists()) or args.force:
+        elif (not ref_270_raw.exists()) or args.force or generated_090:
             _synthesize_side_image(ref_090_sq_path, ref_270_raw, species_desc, 270, args.image_model, args.timeout)
             left_source = f"generated:{args.image_model}"
         else:
@@ -735,15 +944,17 @@ def run_prep_stage(args: argparse.Namespace, rec: dict, run_dir: Path) -> dict:
             left_rgba, target_crown_h=540.0, override_anchor_uv=mirrored_side_anchor
         )
         frame270.save(ref_270_path)
+        left_w = _measure_fg_width_px(ref_270_path)
+        left_width_ratio = round(left_w / max(front_w, 1), 3)
 
         check_4views_jpg = run_dir / "ref_4views_check.jpg"
         _make_4views_comparison_jpg(
             [ref_000_path, ref_090_path, ref_180_path, ref_270_path],
             [
-                f"{args.plant_id} {label_ascii} 0d ({detected_bg})",
-                f"90d Right ({right_bg})",
-                f"180d Rear ({back_bg})",
-                f"270d Left ({left_bg})",
+                f"{args.plant_id} {label_ascii} 0d (w={front_w}px)",
+                f"90d Right (r={right_width_ratio:.2f})",
+                f"180d Rear (IoU={mirror_iou:.2f})",
+                f"270d Left (r={left_width_ratio:.2f})",
             ],
             check_4views_jpg,
         )
@@ -755,20 +966,64 @@ def run_prep_stage(args: argparse.Namespace, rec: dict, run_dir: Path) -> dict:
                 "left_bg": left_bg,
                 "right_anchor_uv": anchor90,
                 "left_anchor_uv": anchor270,
+                "front_width_px": front_w,
+                "right_width_px": right_w,
+                "left_width_px": left_w,
+                "right_width_ratio": right_width_ratio,
+                "left_width_ratio": left_width_ratio,
                 "ref_090": str(ref_090_path),
                 "ref_270": str(ref_270_path),
                 "check_4views_jpg": str(check_4views_jpg),
             }
         )
 
-    prep_meta["qc_status"] = "PASS" if mirror_iou >= 0.78 else "REVIEW"
+    side_ok = True if args.mode != "4quarter" else (prep_meta.get("right_width_ratio", 1.0) >= 0.65)
+    prep_meta["qc_status"] = "PASS" if (mirror_iou >= 0.78 and side_ok) else "REVIEW"
     prompt_info = write_flow_prompt_files(prep_meta, run_dir)
     prep_meta["flow_prompts_json"] = prompt_info["flow_prompts_json"]
     prep_meta["flow_prompts_txt"] = prompt_info["flow_prompts_txt"]
+    export_flow_bundle(args.plant_id, run_dir, prep_meta)
 
     (run_dir / "prep_meta.json").write_text(json.dumps(prep_meta, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(prep_meta, ensure_ascii=False, indent=2))
     return prep_meta
+
+
+def _measure_frame_fg_width_arr(frame_rgb: np.ndarray) -> int:
+    mask = (255 - frame_rgb[:, :, :3].min(axis=2)) > 45
+    xs = np.where(mask.sum(axis=0) >= 3)[0]
+    return int(xs.max() - xs.min() + 1) if len(xs) else 0
+
+
+def _compute_window_color_and_width_jumps(frames: np.ndarray, num_windows: int = 8) -> dict:
+    n = len(frames)
+    edges = np.linspace(0, n, num_windows + 1, dtype=int)
+    front_w = max(1, _measure_frame_fg_width_arr(frames[0]))
+    win_rgb: list[np.ndarray | None] = []
+    win_w: list[float] = []
+    for k in range(num_windows):
+        a, b = int(edges[k]), max(int(edges[k]) + 1, int(edges[k + 1]))
+        sub = frames[a:b]
+        w_vals = [_measure_frame_fg_width_arr(fr) for fr in sub]
+        win_w.append(float(np.mean(w_vals)))
+        mid_fr = sub[len(sub) // 2][:, :, :3]
+        fmask = extract_foliage_pigment_mask(mid_fr)
+        if int(fmask.sum()) >= 32:
+            win_rgb.append(mid_fr[fmask].astype(np.float64).mean(axis=0))
+        else:
+            fg = (255 - mid_fr.min(axis=2)) > 45
+            win_rgb.append(mid_fr[fg].astype(np.float64).mean(axis=0) if int(fg.sum()) >= 32 else None)
+
+    c_jumps = [
+        float(np.abs(win_rgb[i + 1] - win_rgb[i]).mean())
+        for i in range(len(win_rgb) - 1)
+        if win_rgb[i] is not None and win_rgb[i + 1] is not None
+    ]
+    w_jumps = [abs(win_w[i + 1] - win_w[i]) / float(front_w) for i in range(len(win_w) - 1)]
+    return {
+        "max_color_jump_l1": round(max(c_jumps) if c_jumps else 0.0, 3),
+        "max_width_jump_ratio": round(max(w_jumps) if w_jumps else 0.0, 4),
+    }
 
 
 def _compute_frame_stats(frames: np.ndarray) -> dict:
@@ -782,14 +1037,16 @@ def _compute_frame_stats(frames: np.ndarray) -> dict:
     ratio = round(mx / max(med, 1e-6), 2)
     top5 = sorted([(round(d, 2), idx) for idx, d in enumerate(diffs)], reverse=True)[:5]
 
-    widths = []
-    for f in frames:
-        mask = (255 - f.min(axis=2)) > 45
-        xs = np.where(mask.sum(axis=0) >= 3)[0]
-        widths.append(int(xs.max() - xs.min() + 1) if len(xs) else 0)
+    widths = [_measure_frame_fg_width_arr(f) for f in frames]
     min_w = min(widths)
+    max_w = max(widths)
     min_w_frame = widths.index(min_w)
     ref_w = max(widths[0], widths[-1], 1)
+    sh = _compute_segment_sharpness(frames)
+    med_sh = float(np.median(sh)) if len(sh) else 0.0
+    min_sh_ratio = round(float(np.min(sh)) / max(med_sh, 1e-6), 3) if med_sh >= 1.0 else 1.0
+    blur_frames = int(np.sum(sh < 0.78 * med_sh)) if med_sh >= 1.0 else 0
+    win_jumps = _compute_window_color_and_width_jumps(frames, num_windows=8)
 
     return {
         "total_frames": int(n),
@@ -799,9 +1056,16 @@ def _compute_frame_stats(frames: np.ndarray) -> dict:
         "top_5_jumps": top5,
         "front_width_px": int(widths[0]),
         "end_width_px": int(widths[-1]),
+        "max_width_px": int(max_w),
         "min_width_px": int(min_w),
         "min_width_frame": int(min_w_frame),
         "min_width_ratio": round(min_w / ref_w, 3),
+        "sharpness_median": round(med_sh, 2),
+        "sharpness_min_ratio": min_sh_ratio,
+        "blur_frames": blur_frames,
+        "max_color_jump_l1": win_jumps["max_color_jump_l1"],
+        "max_width_jump_ratio": win_jumps["max_width_jump_ratio"],
+        "motion_profile": compute_motion_profile(frames, num_windows=8),
     }
 
 
@@ -881,8 +1145,8 @@ def _generate_single_half_video(
     omni_mod,
     first_uri: str,
     first_mime: str,
-    last_uri: str,
-    last_mime: str,
+    last_uri: str | None,
+    last_mime: str | None,
     prompt_text: str,
     out_mp4: Path,
     model: str,
@@ -896,9 +1160,10 @@ def _generate_single_half_video(
 
     input_parts = [
         {"type": "image", "uri": first_uri, "mime_type": first_mime},
-        {"type": "image", "uri": last_uri, "mime_type": last_mime},
-        {"type": "text", "text": prompt_text},
     ]
+    if last_uri and last_mime:
+        input_parts.append({"type": "image", "uri": last_uri, "mime_type": last_mime})
+    input_parts.append({"type": "text", "text": prompt_text})
     video_config = {
         "type": "video",
         "delivery": "uri",
@@ -921,74 +1186,126 @@ def _generate_single_half_video(
             except errors.APIError as e:
                 raise RuntimeError(f"API Error resuming interaction {interaction_id}: {omni_mod.sanitize_error(e)}")
 
-    if interaction is None:
-        try:
-            interaction = client.interactions.create(
-                api_version="v1beta",
-                model=model,
-                input=input_parts,
-                response_format=video_config,
-                background=True,
-                timeout=60.0,
-            )
-        except errors.APIError as e:
-            err_msg = str(e).lower()
-            if getattr(e, "code", None) == 400 and "background" in err_msg:
-                print(
-                    f"background=True unsupported for '{model}' ({omni_mod.sanitize_error(e)}); "
-                    "falling back once to synchronous create (attempts=1)..."
-                )
-                try:
-                    interaction = client.interactions.create(
-                        api_version="v1beta",
-                        model=model,
-                        input=input_parts,
-                        response_format=video_config,
-                        timeout=float(timeout),
-                    )
-                except errors.APIError as sync_err:
-                    raise RuntimeError(f"API Error generating video: {omni_mod.sanitize_error(sync_err)}")
-            else:
-                raise RuntimeError(f"API Error generating video: {omni_mod.sanitize_error(e)}")
-
-        interaction_id = getattr(interaction, "id", None)
-        if interaction_id:
-            id_file.write_text(str(interaction_id), encoding="utf-8")
-
     last_log_t = t0
-    while True:
-        status = str(getattr(interaction, "status", "") or "").lower()
-        if status in ("failed", "cancelled", "incomplete"):
-            if id_file.exists():
-                id_file.unlink()
-            raise RuntimeError(f"Interaction {interaction_id} ended with status={status}")
+    for create_attempt in range(1, 4):
+        if interaction is None:
+            try:
+                interaction = client.interactions.create(
+                    api_version="v1beta",
+                    model=model,
+                    input=input_parts,
+                    response_format=video_config,
+                    background=True,
+                    timeout=60.0,
+                )
+            except errors.APIError as e:
+                err_msg = str(e).lower()
+                if getattr(e, "code", None) == 400 and "background" in err_msg:
+                    print(
+                        f"background=True unsupported for '{model}' ({omni_mod.sanitize_error(e)}); "
+                        "falling back once to synchronous create (attempts=1)..."
+                    )
+                    try:
+                        interaction = client.interactions.create(
+                            api_version="v1beta",
+                            model=model,
+                            input=input_parts,
+                            response_format=video_config,
+                            timeout=float(timeout),
+                        )
+                    except errors.APIError as sync_err:
+                        raise RuntimeError(f"API Error generating video: {omni_mod.sanitize_error(sync_err)}")
+                else:
+                    raise RuntimeError(f"API Error generating video: {omni_mod.sanitize_error(e)}")
 
-        output_video = _extract_output_video(interaction)
-        if status == "completed":
-            break
-        if status == "" and output_video is not None:
-            break
-        if status not in ("in_progress", "queued", "running", "pending", ""):
-            break
+            interaction_id = getattr(interaction, "id", None)
+            if interaction_id:
+                id_file.write_text(str(interaction_id), encoding="utf-8")
 
-        if time.time() - t0 > float(timeout):
-            raise TimeoutError(
-                f"Polling interaction {interaction_id} exceeded {timeout}s; re-run to resume without re-creating"
-            )
-        if not interaction_id:
+        succeeded = False
+        while True:
+            status = str(getattr(interaction, "status", "") or "").lower()
+            if status in ("failed", "incomplete"):
+                err_obj = (
+                    getattr(interaction, "errors", None)
+                    or getattr(interaction, "error", None)
+                    or getattr(interaction, "status_message", None)
+                )
+                if err_obj is None and hasattr(interaction, "model_dump"):
+                    dump = interaction.model_dump(exclude_none=True)
+                    err_obj = {k: dump[k] for k in ("status", "errors", "error", "status_message") if k in dump}
+                err_detail = omni_mod.sanitize_error(err_obj) if err_obj else "none"
+                is_quota_err = "RESOURCE_EXHAUSTED" in err_detail.upper()
+                if id_file.exists():
+                    id_file.unlink()
+                if is_quota_err:
+                    if create_attempt == 1:
+                        wait_s = 20.0
+                        print(
+                            f"[omni retry {create_attempt}/3] Interaction {interaction_id} ended with status={status}, "
+                            f"detail={err_detail}; sleeping {wait_s:.0f}s before recreating once..."
+                        )
+                        time.sleep(wait_s)
+                        interaction = None
+                        interaction_id = None
+                        break
+                    raise RuntimeError(
+                        f"GEMINI_RESOURCE_EXHAUSTED: Interaction {interaction_id} ended with status={status}, detail={err_detail}"
+                    )
+                if create_attempt < 3:
+                    wait_s = 8.0 * create_attempt
+                    print(
+                        f"[omni retry {create_attempt}/3] Interaction {interaction_id} ended with status={status}, "
+                        f"detail={err_detail}; sleeping {wait_s:.0f}s before recreating..."
+                    )
+                    time.sleep(wait_s)
+                    interaction = None
+                    interaction_id = None
+                    break
+                raise RuntimeError(f"Interaction {interaction_id} ended with status={status}, detail={err_detail}")
+            if status == "cancelled":
+                err_obj = (
+                    getattr(interaction, "errors", None)
+                    or getattr(interaction, "error", None)
+                    or getattr(interaction, "status_message", None)
+                )
+                err_detail = omni_mod.sanitize_error(err_obj) if err_obj else "none"
+                if id_file.exists():
+                    id_file.unlink()
+                raise RuntimeError(f"Interaction {interaction_id} ended with status={status}, detail={err_detail}")
+
+            output_video = _extract_output_video(interaction)
+            if status == "completed":
+                succeeded = True
+                break
+            if status == "" and output_video is not None:
+                succeeded = True
+                break
+            if status not in ("in_progress", "queued", "running", "pending", "", "failed", "incomplete", "cancelled"):
+                succeeded = True
+                break
+
+            if time.time() - t0 > float(timeout):
+                raise TimeoutError(
+                    f"Polling interaction {interaction_id} exceeded {timeout}s; re-run to resume without re-creating"
+                )
+            if not interaction_id:
+                succeeded = True
+                break
+
+            time.sleep(5.0)
+            try:
+                interaction = _get_interaction_with_retry(client, interaction_id, omni_mod)
+            except errors.APIError as e:
+                raise RuntimeError(f"API Error polling interaction {interaction_id}: {omni_mod.sanitize_error(e)}")
+
+            now = time.time()
+            if now - last_log_t >= 15.0:
+                cur_status = str(getattr(interaction, "status", "") or "")
+                print(f"Polling {interaction_id}... status={cur_status} ({now - t0:.1f}s elapsed)")
+                last_log_t = now
+        if succeeded:
             break
-
-        time.sleep(5.0)
-        try:
-            interaction = _get_interaction_with_retry(client, interaction_id, omni_mod)
-        except errors.APIError as e:
-            raise RuntimeError(f"API Error polling interaction {interaction_id}: {omni_mod.sanitize_error(e)}")
-
-        now = time.time()
-        if now - last_log_t >= 15.0:
-            cur_status = str(getattr(interaction, "status", "") or "")
-            print(f"Polling {interaction_id}... status={cur_status} ({now - t0:.1f}s elapsed)")
-            last_log_t = now
 
     output_video = _extract_output_video(interaction)
     if not output_video:
@@ -1066,6 +1383,622 @@ def _save_four_quarter_preview(quarter_frames: list[tuple[str, np.ndarray]], out
     _save_preview_grid(labeled, 6, 6, out_jpg)
 
 
+def _save_single360_preview(frames: np.ndarray, out_jpg: Path) -> None:
+    idxs = np.linspace(0, max(0, len(frames) - 2), 36, dtype=int)
+    labeled = [(f"F{idx_pos:02d} (S#{int(f_idx)})", frames[int(f_idx)]) for idx_pos, f_idx in enumerate(idxs)]
+    _save_preview_grid(labeled, 6, 6, out_jpg)
+
+
+def _clean_video_frame_for_upload(
+    frame_rgb: np.ndarray,
+    out_png: Path,
+    plant_type: str = "tree",
+    ref_000_path: Path | None = None,
+) -> dict:
+    """Re-extract foreground, lock foliage CIE Lab palette + aspect width to ref_000, and align on 1280x720."""
+    arr = _mask_16x9_corner_watermark(frame_rgb)[:, :, :3].copy()
+    pil_raw = Image.fromarray(arr, mode="RGB").filter(ImageFilter.UnsharpMask(radius=1.2, percent=115, threshold=3))
+    rgba_pil, _ = _extract_clean_rgba(pil_raw, white_key_mode="border_only")
+    rgba_arr = np.array(rgba_pil, dtype=np.uint8)
+    sx_applied = 1.0
+    color_locked = False
+
+    if ref_000_path is not None and ref_000_path.exists():
+        ref_rgba_pil, _ = _extract_clean_rgba(Image.open(ref_000_path), white_key_mode="border_only")
+        ref_arr = np.array(ref_rgba_pil, dtype=np.uint8)
+        ref_stats = compute_foliage_lab_stats(ref_arr[:, :, :3], ref_arr[:, :, 3])
+        if ref_stats is not None:
+            rgba_arr = harmonize_foliage_rgba_to_stats(rgba_arr, ref_stats, l_blend=0.45, ab_blend=0.85)
+            color_locked = True
+        ry, rx = np.where(ref_arr[:, :, 3] > 12)
+        cy, cx = np.where(rgba_arr[:, :, 3] > 12)
+        if len(rx) > 0 and len(cx) > 0:
+            ref_w = int(rx.max() - rx.min() + 1)
+            ref_h = int(ry.max() - ry.min() + 1)
+            cur_w = int(cx.max() - cx.min() + 1)
+            cur_h = int(cy.max() - cy.min() + 1)
+            ref_aspect = float(ref_w) / max(float(ref_h), 1.0)
+            cur_aspect = float(cur_w) / max(float(cur_h), 1.0)
+            if ref_aspect >= 0.65 and (0.72 * ref_aspect <= cur_aspect <= 1.25 * ref_aspect) and abs(cur_aspect - ref_aspect) > 0.012 * ref_aspect:
+                sx_applied = float(np.clip(ref_aspect / max(cur_aspect, 1e-4), 0.90, 1.14))
+                rgba_pil = Image.fromarray(rgba_arr, mode="RGBA").resize(
+                    (max(1, int(round(rgba_arr.shape[1] * sx_applied))), rgba_arr.shape[0]),
+                    Image.Resampling.LANCZOS,
+                )
+            else:
+                rgba_pil = Image.fromarray(rgba_arr, mode="RGBA")
+        else:
+            rgba_pil = Image.fromarray(rgba_arr, mode="RGBA")
+    else:
+        rgba_pil = Image.fromarray(rgba_arr, mode="RGBA")
+
+    aligned_16x9, _, _ = _calibrate_and_align_16x9(rgba_pil, target_crown_h=540.0, plant_type=plant_type)
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    aligned_16x9.save(out_png)
+    return {
+        "color_locked": color_locked,
+        "sx_applied": round(sx_applied, 4),
+        "out_width_px": _measure_frame_fg_width_arr(np.array(aligned_16x9, dtype=np.uint8)),
+    }
+
+
+def _run_openloop_video_stage(
+    args: argparse.Namespace,
+    prep_meta: dict,
+    run_dir: Path,
+    client,
+    omni_mod,
+    species_desc: str,
+) -> dict:
+    import imageio.v3 as iio
+
+    open_mp4 = run_dir / "openloop_raw.mp4"
+    prefix_mp4 = run_dir / "openloop_prefix.mp4"
+    self_trim_mp4 = run_dir / "openloop_self360.mp4"
+    piv_png = run_dir / "openloop_piv.png"
+    close_mp4 = run_dir / "openloop_close.mp4"
+    plan_path = run_dir / "openloop_plan.json"
+
+    open_duration = "6s" if getattr(args, "duration", "3s") == "3s" else args.duration
+    need_open = args.force or not open_mp4.exists()
+
+    def _eval_open_qc(st: dict) -> tuple[bool, float, list[str]]:
+        mp = st.get("motion_profile") or {}
+        rev = int(mp.get("reversal_windows", 0))
+        net_dx = float(mp.get("net_dx", 0.0))
+        spike = float(st.get("cut_spike_ratio", 1.0))
+        min_wr = float(st.get("min_width_ratio", 1.0))
+        reasons: list[str] = []
+        if rev > 0:
+            reasons.append(f"reversal_windows={rev}")
+        if abs(net_dx) < 110.0:
+            reasons.append(f"insufficient_spin_dx={net_dx}")
+        if spike > 2.15:
+            reasons.append(f"cut_spike_ratio={spike}")
+        if min_wr < 0.62:
+            reasons.append(f"min_width_ratio={min_wr}")
+        # Prefer negative net_dx (CW right-to-left) slightly, while penalizing reversals & cuts heavily
+        dir_bonus = 15.0 if net_dx <= -110.0 else 0.0
+        score = (
+            (-rev * 80.0)
+            + min(abs(net_dx), 360.0) * 0.25
+            + dir_bonus
+            - max(0.0, spike - 1.5) * 30.0
+            + min_wr * 25.0
+        )
+        return len(reasons) == 0, round(score, 3), reasons
+
+    uri_000, mime_000 = _upload_and_wait(client, prep_meta["ref_000"], "image/png", omni_mod.normalize_file_uri)
+    prompt_open = build_flow_prompts(prep_meta)["openloop_360"]
+
+    id_open, el_open = (None, 0.0)
+    if need_open:
+        print(f"\n[{args.plant_id}] Stage 2A (openloop): Generating first-frame-only continuous spin ({open_duration})...")
+        id_open, el_open = _generate_single_half_video(
+            client, omni_mod, uri_000, mime_000, None, None, prompt_open, open_mp4,
+            args.video_model, open_duration, args.resolution, args.timeout, force=args.force,
+        )
+
+    frames_open, stats_open = _analyze_mp4(open_mp4)
+    ok_o, sc_o, rsn_o = _eval_open_qc(stats_open)
+    stats_open["qc_pass"] = ok_o
+    stats_open["qc_score"] = sc_o
+    stats_open["qc_reasons"] = rsn_o
+    if need_open and not ok_o:
+        print(
+            f"[{args.plant_id}] [openloop QC RETRY] Open-loop spin failed gate "
+            f"({', '.join(rsn_o)}, dx_curve={stats_open.get('motion_profile', {}).get('dx_curve')}); retrying once..."
+        )
+        bak_o = open_mp4.with_name("openloop_raw_attempt1.mp4")
+        shutil.copy2(open_mp4, bak_o)
+        id_o2, el_o2 = _generate_single_half_video(
+            client, omni_mod, uri_000, mime_000, None, None, prompt_open, open_mp4,
+            args.video_model, open_duration, args.resolution, args.timeout, force=True,
+        )
+        el_open = round(el_open + el_o2, 2)
+        fr_o2, st_o2 = _analyze_mp4(open_mp4)
+        ok_o2, sc_o2, rsn_o2 = _eval_open_qc(st_o2)
+        st_o2["qc_pass"] = ok_o2
+        st_o2["qc_score"] = sc_o2
+        st_o2["qc_reasons"] = rsn_o2
+        if ok_o2 or sc_o2 >= sc_o:
+            id_open, frames_open, stats_open = id_o2, fr_o2, st_o2
+            bak_o.unlink(missing_ok=True)
+            print(f"[{args.plant_id}] [openloop QC RETRY] Adopted open-loop retry (score {sc_o} -> {sc_o2})")
+        else:
+            shutil.move(str(bak_o), str(open_mp4))
+            print(f"[{args.plant_id}] [openloop QC RETRY] Restored open-loop attempt 1 (score {sc_o} > retry {sc_o2})")
+
+    print(f"[{args.plant_id}] Open-loop raw stats:", json.dumps(stats_open))
+
+    n = len(frames_open)
+    step_dx = np.array(
+        [_estimate_horizontal_flow_step(frames_open[i], frames_open[i + 1], max_shift=16) for i in range(n - 1)],
+        dtype=np.float64,
+    )
+    sharpness = _compute_segment_sharpness(frames_open)
+    dom_sign = -1.0 if float(step_dx.sum()) <= 0.0 else 1.0
+    fwd = np.maximum(step_dx * dom_sign, 0.0)
+    cum_rot = np.concatenate([[0.0], np.cumsum(fwd)])
+    total_rot = float(cum_rot[-1])
+
+    f0 = frames_open[0].astype(np.float32)
+    l1_to_start = np.array([float(np.abs(frames_open[t].astype(np.float32) - f0).mean()) for t in range(n)], dtype=np.float64)
+    med_sh_open = float(np.median(sharpness)) if len(sharpness) else 0.0
+
+    # Detect first sustained cross-dissolve / blur streak (>= 3 consecutive frames < 0.82 * med_sh) after frame 32
+    first_blur_streak = None
+    if med_sh_open >= 1.0:
+        sh_thresh = 0.82 * med_sh_open
+        for t in range(32, n - 2):
+            if sharpness[t] < sh_thresh and sharpness[t + 1] < sh_thresh and sharpness[t + 2] < sh_thresh:
+                first_blur_streak = t
+                break
+
+    # Self-closure is accepted ONLY if ZERO blur streak occurred before the return frame
+    peak_l1 = float(np.max(l1_to_start[8:])) if n > 8 else 0.0
+    cand_self = [
+        t for t in range(36, first_blur_streak if first_blur_streak is not None else n)
+        if cum_rot[t] >= 75.0 and float(np.max(l1_to_start[:t])) >= 0.75 * peak_l1
+    ]
+    best_self_t = min(cand_self, key=lambda t: l1_to_start[t]) if cand_self else None
+    best_self_l1 = float(l1_to_start[best_self_t]) if best_self_t is not None else 999.0
+
+    id_close, el_close = (None, 0.0)
+    stats_close = None
+    raw_preview_jpg = run_dir / "raw_preview_36.jpg"
+
+    if best_self_t is not None and best_self_l1 <= 5.5:
+        print(
+            f"[{args.plant_id}] Crisp open-loop naturally closed 360-deg at frame #{best_self_t} "
+            f"(l1_to_start={best_self_l1:.3f}, cum_rot={cum_rot[best_self_t]:.1f}px)!"
+        )
+        trimmed_self = frames_open[: best_self_t + 1]
+        iio.imwrite(str(self_trim_mp4), trimmed_self, plugin="FFMPEG", fps=24)
+        _save_single360_preview(trimmed_self, raw_preview_jpg)
+        plan = {
+            "closure_mode": "self_360",
+            "reverse_spin": bool(dom_sign > 0),
+            "single_mp4": str(self_trim_mp4),
+            "self_end_frame": int(best_self_t),
+            "self_l1_to_start": round(best_self_l1, 3),
+            "total_rot_px": round(float(cum_rot[best_self_t]), 2),
+        }
+    else:
+        ref_000_path = Path(prep_meta["ref_000"])
+        front_w_ref = max(1, int(stats_open.get("front_width_px", 556)))
+
+        # Truncate Seg 1 strictly BEFORE any late cross-dissolve streak with a 6-frame safety margin
+        if first_blur_streak is not None and first_blur_streak >= 36:
+            t_piv1 = max(32, first_blur_streak - 6)
+            print(
+                f"[{args.plant_id}] Seg 1 crisp open-loop prefix truncated at frame #{t_piv1} "
+                f"(before blur at #{first_blur_streak}, rot1={cum_rot[t_piv1]:.1f}px)"
+            )
+        else:
+            t_piv1 = int(np.clip(np.searchsorted(cum_rot, 0.55 * total_rot), 32, n - 4))
+        lo_p1, hi_p1 = max(32, t_piv1 - 4), t_piv1
+        t_piv1 = max(
+            range(lo_p1, hi_p1 + 1),
+            key=lambda k: float(sharpness[k]) + 12.0 * (_measure_frame_fg_width_arr(frames_open[k]) / front_w_ref),
+        )
+
+        seg1_frames = frames_open[: t_piv1 + 1]
+        iio.imwrite(str(prefix_mp4), seg1_frames, plugin="FFMPEG", fps=24)
+        ptype_cur = str(prep_meta.get("plant_type") or "tree")
+        piv1_lock = _clean_video_frame_for_upload(
+            frames_open[t_piv1], piv_png, plant_type=ptype_cur, ref_000_path=ref_000_path
+        )
+        print(f"[{args.plant_id}] Seg 1 locked pivot #{t_piv1}: {json.dumps(piv1_lock)}")
+        rot1 = float(cum_rot[t_piv1])
+
+        if dom_sign < 0:
+            dir_words = "clockwise when viewed from above"
+            sweep_words = "from viewer-RIGHT to viewer-LEFT across the front of the central trunk"
+        else:
+            dir_words = "counter-clockwise when viewed from above"
+            sweep_words = "from viewer-LEFT to viewer-RIGHT across the front of the central trunk"
+
+        # Advance pure open-loop continuation steps until cumulative forward rotation >= 215px (~260-275 deg, strictly > 180 deg)
+        # so the final closure arc (< 100 deg) is guaranteed to take the forward shortest geodesic path!
+        seg_paths_open: list[Path] = [prefix_mp4]
+        seg_frames_open: list[np.ndarray] = [seg1_frames]
+        seg_rots_open: list[float] = [rot1]
+        cur_piv_png = piv_png
+        cum_total = rot1
+        step_idx = 2
+        ran_new_open_step = False
+
+        prompt_cont = (
+            f"One single continuous unbroken locked-camera 3D studio turntable continuation animation of this exact "
+            f"full-volume three-dimensional {species_desc} plant (rendered in crisp botanical watercolor and fine dark ink line art) "
+            "on a pure solid #FFFFFF seamless white background, with ZERO cuts, ZERO jump cuts, ZERO cross-dissolves, and ZERO pauses. "
+            "Use this image as the exact starting frame. The camera is bolted completely stationary—NEVER orbit, pan, or zoom the camera, "
+            "and NEVER introduce any foreground branch or object entering from the screen edges. "
+            f"Right from the very first frame, continue rotating the entire 3D plant smoothly in the {dir_words} direction at a steady "
+            f"uniform angular velocity (45 degrees per second) around its fixed bottom-center trunk or stem axis—with all near-side "
+            f"foreground branches and leaves sweeping continuously {sweep_words}, while far-side branches pass in 3D parallax behind "
+            "the trunk (showing natural rear foliage occluding the front trunk fork as it turns past the back side). Maintain plump "
+            "3D spherical crown volume and crisp ink outlines on every frame—NEVER reverse direction, cross-dissolve, or sway. Silent video."
+        )
+
+        est_circum_px = max(220.0, 0.675 * float(front_w_ref))
+        min_open_rot = round(0.77 * est_circum_px, 1)
+        target_open_rot = round(0.81 * est_circum_px, 1)
+
+        while cum_total < min_open_rot and step_idx <= 5:
+            s_mp4 = run_dir / f"openloop_seg{step_idx}.mp4"
+            s_trim_mp4 = run_dir / f"openloop_seg{step_idx}_prefix.mp4"
+            next_piv_png = run_dir / f"openloop_piv{step_idx}.png"
+            need_s = args.force or need_open or ran_new_open_step or (not s_mp4.exists())
+            if need_s:
+                uri_p, mime_p = _upload_and_wait(client, str(cur_piv_png), "image/png", omni_mod.normalize_file_uri)
+                print(
+                    f"\n[{args.plant_id}] Stage 2B-{step_idx - 1} (openloop seg{step_idx}): "
+                    f"Advancing open-loop from {cur_piv_png.name} (cum={cum_total:.1f}px, 3s, no last-frame)..."
+                )
+                try:
+                    _, el_s = _generate_single_half_video(
+                        client, omni_mod, uri_p, mime_p, None, None, prompt_cont, s_mp4,
+                        args.video_model, "3s", args.resolution, args.timeout, force=True,
+                    )
+                    el_open = round(el_open + el_s, 2)
+                    ran_new_open_step = True
+                except Exception as init_seg_err:
+                    if "GEMINI_RESOURCE_EXHAUSTED" in str(init_seg_err):
+                        raise
+                    if cum_total >= 0.62 * est_circum_px:
+                        print(
+                            f"[{args.plant_id}] [openloop seg{step_idx} ABORT-TO-CLOSURE] Omni failed at "
+                            f"cum={cum_total:.1f}px ({init_seg_err}); closing cleanly from {cur_piv_png.name}!"
+                        )
+                        s_mp4.unlink(missing_ok=True)
+                        break
+                    raise
+
+            def _find_early_splay(frames_arr: np.ndarray) -> int | None:
+                return next(
+                    (t for t in range(8, len(frames_arr) - 1) if _measure_frame_fg_width_arr(frames_arr[t]) > int(1.045 * front_w_ref)),
+                    None,
+                )
+
+            fr_s, st_s = _analyze_mp4(s_mp4)
+            mp_s = st_s.get("motion_profile") or {}
+            splay_s = _find_early_splay(fr_s)
+            bad_s = (
+                (float(mp_s.get("net_dx", 0.0)) * dom_sign) < 25.0
+                or int(mp_s.get("reversal_windows", 0)) > 0
+                or float(st_s.get("cut_spike_ratio", 1.0)) > 2.2
+                or int(st_s.get("max_width_px", 0)) > int(1.22 * max(int(st_s.get("front_width_px", 1)), 1))
+                or (splay_s is not None and splay_s < 20)
+            )
+            if need_s and bad_s:
+                print(
+                    f"[{args.plant_id}] [openloop seg{step_idx} RETRY] Failed QC "
+                    f"(spike={st_s.get('cut_spike_ratio')}, max_w={st_s.get('max_width_px')}, splay={splay_s}, "
+                    f"dx={mp_s.get('dx_curve')}); sleeping 6s before retrying once..."
+                )
+                time.sleep(6.0)
+                uri_p, mime_p = _upload_and_wait(client, str(cur_piv_png), "image/png", omni_mod.normalize_file_uri)
+                try:
+                    _, el_sr = _generate_single_half_video(
+                        client, omni_mod, uri_p, mime_p, None, None, prompt_cont, s_mp4,
+                        args.video_model, "3s", args.resolution, args.timeout, force=True,
+                    )
+                    el_open = round(el_open + el_sr, 2)
+                except Exception as seg_err:
+                    if "GEMINI_RESOURCE_EXHAUSTED" in str(seg_err):
+                        raise
+                    print(f"[{args.plant_id}] [openloop seg{step_idx} RETRY] Transient failure ({seg_err})")
+                fr_s, st_s = _analyze_mp4(s_mp4)
+                mp_s = st_s.get("motion_profile") or {}
+                splay_s = _find_early_splay(fr_s)
+                bad_s = (
+                    (float(mp_s.get("net_dx", 0.0)) * dom_sign) < 25.0
+                    or int(mp_s.get("reversal_windows", 0)) > 0
+                    or float(st_s.get("cut_spike_ratio", 1.0)) > 2.2
+                    or int(st_s.get("max_width_px", 0)) > int(1.22 * max(int(st_s.get("front_width_px", 1)), 1))
+                    or (splay_s is not None and splay_s < 20)
+                )
+
+            if (bad_s or (splay_s is not None and splay_s < 18)) and cum_total >= 0.62 * est_circum_px:
+                print(
+                    f"[{args.plant_id}] [openloop seg{step_idx} ABORT-TO-CLOSURE] Segment remained noisy after retry at "
+                    f"cum={cum_total:.1f}px; discarding {s_mp4.name} and closing from {cur_piv_png.name}!"
+                )
+                s_mp4.unlink(missing_ok=True)
+                s_trim_mp4.unlink(missing_ok=True)
+                next_piv_png.unlink(missing_ok=True)
+                break
+
+            print(f"[{args.plant_id}] Open-loop Seg {step_idx} stats:", json.dumps(st_s))
+            ns = len(fr_s)
+            sdx_s = np.array(
+                [_estimate_horizontal_flow_step(fr_s[i], fr_s[i + 1], max_shift=16) for i in range(ns - 1)],
+                dtype=np.float64,
+            )
+            sh_s = _compute_segment_sharpness(fr_s)
+            med_sh_s = float(np.median(sh_s)) if len(sh_s) else 0.0
+            cum_s = np.concatenate([[0.0], np.cumsum(np.maximum(sdx_s * dom_sign, 0.0))])
+            blur_s = None
+            if med_sh_s >= 1.0:
+                for t in range(20, ns - 2):
+                    if sh_s[t] < 0.82 * med_sh_s and sh_s[t + 1] < 0.82 * med_sh_s:
+                        blur_s = t
+                        break
+            max_ts = (blur_s - 5) if (blur_s is not None and blur_s >= 25) else (ns - 2)
+            if splay_s is not None and splay_s >= 18:
+                max_ts = min(max_ts, splay_s - 3)
+            want_rs = min(float(cum_s[max_ts]), max(42.0, target_open_rot - cum_total))
+            min_piv_t = min(20, max_ts)
+            t_piv_s = int(np.clip(np.searchsorted(cum_s, want_rs), min_piv_t, max_ts))
+            lo_ps, hi_ps = max(14, t_piv_s - 3), t_piv_s
+            t_piv_s = max(
+                range(lo_ps, hi_ps + 1),
+                key=lambda k: float(sh_s[k]) - 25.0 * abs(_measure_frame_fg_width_arr(fr_s[k]) / front_w_ref - 1.0),
+            )
+            s_out = fr_s[: t_piv_s + 1]
+            iio.imwrite(str(s_trim_mp4), s_out, plugin="FFMPEG", fps=24)
+            piv_s_lock = _clean_video_frame_for_upload(
+                fr_s[t_piv_s], next_piv_png, plant_type=ptype_cur, ref_000_path=ref_000_path
+            )
+            print(f"[{args.plant_id}] Seg {step_idx} locked pivot #{t_piv_s}: {json.dumps(piv_s_lock)}")
+            r_s = float(cum_s[t_piv_s])
+            seg_paths_open.append(s_trim_mp4)
+            seg_frames_open.append(s_out)
+            seg_rots_open.append(r_s)
+            cum_total += r_s
+            cur_piv_png = next_piv_png
+            print(f"[{args.plant_id}] Seg {step_idx} crisp prefix truncated at #{t_piv_s} (rot={r_s:.1f}px, cum={cum_total:.1f}px)")
+            step_idx += 1
+
+        close_start_png = cur_piv_png
+        need_close = args.force or need_open or ran_new_open_step or (not close_mp4.exists())
+        rem_deg = int(np.clip(round(360.0 * (1.0 - cum_total / max(est_circum_px, 1.0))), 45, 110))
+        start_deg = 360 - rem_deg
+        prompt_close = (
+            f"One single continuous unbroken locked-camera {rem_deg}-degree 3D studio turntable loop-closure animation of this exact "
+            f"full-volume three-dimensional {species_desc} plant (rendered in crisp botanical watercolor and fine dark ink line art) "
+            "on a pure solid #FFFFFF seamless white background, with ZERO cuts, ZERO jump cuts, ZERO cross-dissolves, and ZERO pauses. "
+            f"Use the first image (~{start_deg}-degree front-side three-quarter view) as the exact starting frame and the second image (0-degree front view) "
+            "as the exact final loop frame. The camera is bolted completely stationary—NEVER orbit the camera. Right from the very first "
+            f"frame, continue rotating the 3D plant smoothly in the exact same {dir_words} direction at a steady uniform angular velocity "
+            f"around its fixed bottom-center trunk or stem axis—with near-side foreground branches and leaves sweeping steadily {sweep_words}—"
+            "until arriving seamlessly at the exact 0-degree front view on the final frame. Maintain plump 3D spherical crown volume and "
+            "consistent studio lighting across every frame, NEVER reverse direction, bounce back, or cross-dissolve. Silent video."
+        )
+
+        if need_close:
+            uri_piv, mime_piv = _upload_and_wait(client, str(close_start_png), "image/png", omni_mod.normalize_file_uri)
+            print(
+                f"\n[{args.plant_id}] Stage 2B-close (openloop geodesic closure): Bridging {close_start_png.name} "
+                f"(cum_rot={cum_total:.1f}px, ~{rem_deg}deg) -> ref_000.png (3s)..."
+            )
+            id_close, el_close = _generate_single_half_video(
+                client, omni_mod, uri_piv, mime_piv, uri_000, mime_000, prompt_close, close_mp4,
+                args.video_model, "3s", args.resolution, args.timeout, force=True,
+            )
+
+        def _score_closure(st_c: dict) -> tuple[bool, float]:
+            mpc = st_c.get("motion_profile") or {}
+            fwd_c = float(mpc.get("net_dx", 0.0)) * dom_sign
+            rev_c = int(mpc.get("reversal_windows", 0))
+            stl_c = int(mpc.get("stall_windows", 0))
+            spk_c = float(st_c.get("cut_spike_ratio", 1.0))
+            blr_c = int(st_c.get("blur_frames", 0))
+            c_jump = float(st_c.get("max_color_jump_l1", 0.0))
+            w_jump = float(st_c.get("max_width_jump_ratio", 0.0))
+            ok_c = (
+                (fwd_c >= 15.0)
+                and (rev_c == 0)
+                and (spk_c <= 2.05)
+                and (stl_c <= 2)
+                and (blr_c <= 2)
+                and (c_jump <= 14.0)
+                and (w_jump <= 0.085)
+            )
+            sc_c = (
+                (60.0 if fwd_c >= 15.0 else -120.0)
+                + min(max(fwd_c, 0.0), 110.0) * 0.35
+                - rev_c * 60.0
+                - max(0.0, spk_c - 1.55) * 35.0
+                - stl_c * 8.0
+                - max(0, blr_c - 2) * 5.0
+                - max(0.0, c_jump - 10.0) * 3.0
+                - max(0.0, w_jump - 0.05) * 250.0
+            )
+            return ok_c, round(sc_c, 3)
+
+        frames_close, stats_close = _analyze_mp4(close_mp4)
+        close_ok, sc_c1 = _score_closure(stats_close)
+        stats_close["qc_pass"] = close_ok
+        stats_close["qc_score"] = sc_c1
+        best_id, best_frames, best_stats, best_ok, best_sc = (
+            id_close, frames_close, stats_close, close_ok, sc_c1
+        )
+        max_close_retries = 3
+        if need_close and not best_ok:
+            bak_best = close_mp4.with_name("openloop_close_best.mp4")
+            shutil.copy2(close_mp4, bak_best)
+            for retry_idx in range(1, max_close_retries + 1):
+                if best_ok:
+                    break
+                mp_c = best_stats.get("motion_profile") or {}
+                print(
+                    f"[{args.plant_id}] [openloop closure RETRY {retry_idx}/{max_close_retries}] Closure failed gate "
+                    f"(score={best_sc}, blur={best_stats.get('blur_frames')}, spike={best_stats.get('cut_spike_ratio')}, "
+                    f"dx_curve={mp_c.get('dx_curve')}); sleeping 6s before retry..."
+                )
+                time.sleep(6.0)
+                uri_piv, mime_piv = _upload_and_wait(client, str(close_start_png), "image/png", omni_mod.normalize_file_uri)
+                try:
+                    id_ci, el_ci = _generate_single_half_video(
+                        client, omni_mod, uri_piv, mime_piv, uri_000, mime_000, prompt_close, close_mp4,
+                        args.video_model, "3s", args.resolution, args.timeout, force=True,
+                    )
+                except Exception as retry_err:
+                    if "GEMINI_RESOURCE_EXHAUSTED" in str(retry_err):
+                        raise
+                    print(
+                        f"[{args.plant_id}] [openloop closure RETRY {retry_idx}/{max_close_retries}] "
+                        f"Transient failure ({retry_err}); continuing..."
+                    )
+                    continue
+                el_close = round(el_close + el_ci, 2)
+                fr_ci, st_ci = _analyze_mp4(close_mp4)
+                ok_ci, sc_ci = _score_closure(st_ci)
+                st_ci["qc_pass"] = ok_ci
+                st_ci["qc_score"] = sc_ci
+                if (ok_ci and not best_ok) or (ok_ci == best_ok and sc_ci >= best_sc):
+                    print(
+                        f"[{args.plant_id}] [openloop closure RETRY {retry_idx}] Adopted retry "
+                        f"(score {best_sc} -> {sc_ci}, blur={st_ci.get('blur_frames')})"
+                    )
+                    best_id, best_frames, best_stats, best_ok, best_sc = id_ci, fr_ci, st_ci, ok_ci, sc_ci
+                    shutil.copy2(close_mp4, bak_best)
+                else:
+                    print(
+                        f"[{args.plant_id}] [openloop closure RETRY {retry_idx}] Kept best "
+                        f"(best={best_sc} > cand={sc_ci}, blur={st_ci.get('blur_frames')})"
+                    )
+            shutil.move(str(bak_best), str(close_mp4))
+            id_close, frames_close, stats_close = best_id, best_frames, best_stats
+
+        print(f"[{args.plant_id}] Open-loop closure stats:", json.dumps(stats_close))
+
+        rot_close = max(20.0, abs(float(stats_close["motion_profile"]["net_dx"])))
+        all_rots = seg_rots_open + [rot_close]
+        tot_r = max(sum(all_rots), 1e-6)
+        min_seg_cnt = 3 if len(all_rots) >= 6 else (4 if len(all_rots) >= 5 else 5)
+        raw_cnts = [max(min_seg_cnt, int(round(36.0 * r / tot_r))) for r in all_rots]
+        close_floor = 9 if rot_close >= 60.0 else min_seg_cnt
+        if raw_cnts[-1] < close_floor:
+            raw_cnts[-1] = close_floor
+        while sum(raw_cnts) > 36:
+            cands = [i for i in range(len(raw_cnts) - 1) if raw_cnts[i] > min_seg_cnt]
+            if not cands:
+                mx_i = max(range(len(raw_cnts)), key=lambda i: raw_cnts[i])
+            else:
+                mx_i = max(cands, key=lambda i: raw_cnts[i])
+            raw_cnts[mx_i] -= 1
+        while sum(raw_cnts) < 36:
+            mn_i = max(range(len(raw_cnts)), key=lambda i: all_rots[i] / max(raw_cnts[i], 1))
+            raw_cnts[mn_i] += 1
+
+        seg_list = [str(p) for p in seg_paths_open] + [str(close_mp4)]
+        cnt_list = [int(c) for c in raw_cnts]
+        all_seg_frames = seg_frames_open + [frames_close]
+        labeled = []
+        pos_cur = 0
+        for si, (s_fr, s_cnt) in enumerate(zip(all_seg_frames, cnt_list)):
+            tag = f"O{si + 1}" if si < len(seg_frames_open) else "C"
+            idxs_s = np.linspace(0, max(0, len(s_fr) - 2), s_cnt, dtype=int)
+            for k in idxs_s:
+                labeled.append((f"F{pos_cur:02d} ({tag}#{int(k)})", s_fr[int(k)]))
+                pos_cur += 1
+        _save_preview_grid(labeled, 6, 6, raw_preview_jpg)
+
+        plan = {
+            "closure_mode": f"short_arc_{len(seg_paths_open)}step",
+            "reverse_spin": bool(dom_sign > 0),
+            "segments": seg_list,
+            "segment_counts": cnt_list,
+            "pivot1_frame_idx": int(t_piv1),
+            "open_rots_px": [round(r, 2) for r in seg_rots_open],
+            "rot_close_px": round(rot_close, 2),
+            "best_self_l1_to_start": round(best_self_l1, 3),
+        }
+
+    plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+    summary = {
+        "plant_id": args.plant_id,
+        "mode": "openloop",
+        "open_duration": open_duration,
+        "openloop_raw_mp4": str(open_mp4),
+        "openloop_close_mp4": str(close_mp4) if close_mp4.exists() else None,
+        "openloop_interaction_id": id_open,
+        "closure_interaction_id": id_close,
+        "elapsed_sec": {"openloop": el_open, "closure": el_close},
+        "openloop_stats": stats_open,
+        "closure_stats": stats_close,
+        "plan": plan,
+        "raw_preview_jpg": str(raw_preview_jpg),
+    }
+    (run_dir / "video_run_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return summary
+
+
+def _run_single360_video_stage(args: argparse.Namespace, prep_meta: dict, run_dir: Path, client, omni_mod) -> dict:
+    single_mp4 = run_dir / "single_360.mp4"
+    need_single = args.force or not single_mp4.exists()
+    duration = "4s" if getattr(args, "duration", "3s") == "3s" else args.duration
+
+    id_s, elapsed_s = (None, 0.0)
+    if need_single:
+        uri_000, mime_000 = _upload_and_wait(client, prep_meta["ref_000"], "image/png", omni_mod.normalize_file_uri)
+        prompt_single = build_flow_prompts(prep_meta)["single_360"]
+        print(f"\n[{args.plant_id}] Stage 2 (single360): Generating full 360-deg loop ({duration})...")
+        id_s, elapsed_s = _generate_single_half_video(
+            client,
+            omni_mod,
+            uri_000,
+            mime_000,
+            uri_000,
+            mime_000,
+            prompt_single,
+            single_mp4,
+            args.video_model,
+            duration,
+            args.resolution,
+            args.timeout,
+            force=args.force,
+        )
+
+    frames_s, stats_s = (_analyze_mp4(single_mp4) if single_mp4.exists() else (None, None))
+    if stats_s is not None:
+        print(f"[{args.plant_id}] Single 360 stats:", json.dumps(stats_s))
+
+    raw_preview_jpg = None
+    if frames_s is not None:
+        raw_preview_jpg = run_dir / "raw_preview_36.jpg"
+        _save_single360_preview(frames_s, raw_preview_jpg)
+
+    summary = {
+        "plant_id": args.plant_id,
+        "mode": "single360",
+        "duration": duration,
+        "single_360_mp4": str(single_mp4) if single_mp4.exists() else None,
+        "single_360_interaction_id": id_s,
+        "elapsed_sec": {"single_360": elapsed_s},
+        "single_360_stats": stats_s,
+        "raw_preview_jpg": str(raw_preview_jpg) if raw_preview_jpg is not None else None,
+    }
+    (run_dir / "video_run_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return summary
+
+
 def _run_2half_video_stage(args: argparse.Namespace, prep_meta: dict, run_dir: Path, client, omni_mod, species_desc: str) -> dict:
     half_a_mp4 = run_dir / "half_a_0_180.mp4"
     half_b_mp4 = run_dir / "half_b_180_360.mp4"
@@ -1088,27 +2021,93 @@ def _run_2half_video_stage(args: argparse.Namespace, prep_meta: dict, run_dir: P
     prompt_a = flow_prompts["half_a"]
     prompt_b = flow_prompts["half_b"]
 
-    id_a, elapsed_a = (None, 0.0)
-    if need_a:
-        print(f"\n[{args.plant_id}] Stage 2A: Generating Half A (0 -> 180 deg, {args.duration})...")
-        id_a, elapsed_a = _generate_single_half_video(
-            client, omni_mod, uri_000, mime_000, uri_180, mime_180, prompt_a, half_a_mp4,
-            args.video_model, args.duration, args.resolution, args.timeout, force=args.force,
+    def _eval_half_qc(stats_h: dict) -> tuple[bool, float, list[str]]:
+        mp = stats_h.get("motion_profile") or {}
+        rev = int(mp.get("reversal_windows", 0))
+        net_dx = float(mp.get("net_dx", 0.0))
+        spike = float(stats_h.get("cut_spike_ratio", 1.0))
+        min_wr = float(stats_h.get("min_width_ratio", 1.0))
+        blur_f = int(stats_h.get("blur_frames", 0))
+        reasons: list[str] = []
+        if rev > 0:
+            reasons.append(f"reversal_windows={rev}")
+        if net_dx > -20.0:
+            reasons.append(f"weak_or_ccw_net_dx={net_dx}")
+        if spike > 2.05:
+            reasons.append(f"cut_spike_ratio={spike}")
+        if min_wr < 0.62:
+            reasons.append(f"min_width_ratio={min_wr}")
+        if blur_f >= 5:
+            reasons.append(f"blur_frames={blur_f}")
+        score = (
+            (-rev * 60.0)
+            + min(abs(min(net_dx, 0.0)), 140.0) * 0.5
+            - max(0.0, net_dx) * 4.0
+            - max(0.0, spike - 1.55) * 25.0
+            - max(0, blur_f - 2) * 4.0
+            + min_wr * 25.0
         )
-    frames_a, stats_a = (_analyze_mp4(half_a_mp4) if half_a_mp4.exists() else (None, None))
-    if stats_a is not None:
-        print(f"[{args.plant_id}] Half A stats:", json.dumps(stats_a))
+        return len(reasons) == 0, round(score, 3), reasons
 
-    id_b, elapsed_b = (None, 0.0)
-    if need_b:
-        print(f"\n[{args.plant_id}] Stage 2B: Generating Half B (180 -> 0 deg, {args.duration})...")
-        id_b, elapsed_b = _generate_single_half_video(
-            client, omni_mod, uri_180, mime_180, uri_000, mime_000, prompt_b, half_b_mp4,
-            args.video_model, args.duration, args.resolution, args.timeout, force=args.force,
-        )
-    frames_b, stats_b = (_analyze_mp4(half_b_mp4) if half_b_mp4.exists() else (None, None))
-    if stats_b is not None:
-        print(f"[{args.plant_id}] Half B stats:", json.dumps(stats_b))
+    def _run_half_with_qc(
+        label: str,
+        need_flag: bool,
+        first_u: str | None,
+        first_m: str | None,
+        last_u: str | None,
+        last_m: str | None,
+        prompt_h: str,
+        mp4_h: Path,
+    ) -> tuple[str | None, float, np.ndarray | None, dict | None]:
+        hid, hel = (None, 0.0)
+        if need_flag:
+            print(f"\n[{args.plant_id}] Stage 2{label}: Generating Half {label} ({args.duration})...")
+            hid, hel = _generate_single_half_video(
+                client, omni_mod, first_u, first_m, last_u, last_m, prompt_h, mp4_h,
+                args.video_model, args.duration, args.resolution, args.timeout, force=args.force,
+            )
+        if not mp4_h.exists():
+            return hid, hel, None, None
+        fr_h, st_h = _analyze_mp4(mp4_h)
+        ok_h, sc_h, rsn_h = _eval_half_qc(st_h)
+        st_h["qc_pass"] = ok_h
+        st_h["qc_score"] = sc_h
+        st_h["qc_reasons"] = rsn_h
+        if need_flag and not ok_h:
+            print(
+                f"[{args.plant_id}] [2half QC RETRY] Half {label} failed gate "
+                f"({', '.join(rsn_h)}, dx_curve={st_h.get('motion_profile', {}).get('dx_curve')}); retrying once..."
+            )
+            bak_h = mp4_h.with_name(f"{mp4_h.stem}_attempt1.mp4")
+            shutil.copy2(mp4_h, bak_h)
+            hid2, hel2 = _generate_single_half_video(
+                client, omni_mod, first_u, first_m, last_u, last_m, prompt_h, mp4_h,
+                args.video_model, args.duration, args.resolution, args.timeout, force=True,
+            )
+            hel = round(hel + hel2, 2)
+            fr_h2, st_h2 = _analyze_mp4(mp4_h)
+            ok_h2, sc_h2, rsn_h2 = _eval_half_qc(st_h2)
+            st_h2["qc_pass"] = ok_h2
+            st_h2["qc_score"] = sc_h2
+            st_h2["qc_reasons"] = rsn_h2
+            st_h2["retried_from_score"] = sc_h
+            if ok_h2 or sc_h2 >= sc_h:
+                hid, fr_h, st_h = hid2, fr_h2, st_h2
+                bak_h.unlink(missing_ok=True)
+                print(f"[{args.plant_id}] [2half QC RETRY] Adopted Half {label} retry (score {sc_h} -> {sc_h2})")
+            else:
+                shutil.move(str(bak_h), str(mp4_h))
+                st_h["retry_rejected_score"] = sc_h2
+                print(f"[{args.plant_id}] [2half QC RETRY] Restored Half {label} attempt 1 (score {sc_h} > retry {sc_h2})")
+        print(f"[{args.plant_id}] Half {label} stats:", json.dumps(st_h))
+        return hid, hel, fr_h, st_h
+
+    id_a, elapsed_a, frames_a, stats_a = _run_half_with_qc(
+        "A", need_a, uri_000, mime_000, uri_180, mime_180, prompt_a, half_a_mp4
+    )
+    id_b, elapsed_b, frames_b, stats_b = _run_half_with_qc(
+        "B", need_b, uri_180, mime_180, uri_000, mime_000, prompt_b, half_b_mp4
+    )
 
     mid_direct_mad = None
     mid_mirror_mad = None
@@ -1155,8 +2154,10 @@ def run_video_stage(args: argparse.Namespace, prep_meta: dict, run_dir: Path) ->
         )
     )
 
+    if getattr(args, "mode", "2half") == "openloop":
+        return _run_openloop_video_stage(args, prep_meta, run_dir, client, omni_mod, species_desc)
     if getattr(args, "mode", "2half") == "single360":
-        raise ValueError("single360 mode uses external/Flow single_360.mp4; run --stages atlas --mode single360 after uploading")
+        return _run_single360_video_stage(args, prep_meta, run_dir, client, omni_mod)
     if getattr(args, "mode", "2half") == "2half":
         return _run_2half_video_stage(args, prep_meta, run_dir, client, omni_mod, species_desc)
 
@@ -1205,7 +2206,13 @@ def run_video_stage(args: argparse.Namespace, prep_meta: dict, run_dir: Path) ->
     seg_sel = getattr(args, "segment", "all")
     if seg_sel == "all":
         want_keys = {"q0", "q1", "q2", "q3"}
-    elif seg_sel in {"q0", "q1", "q2", "q3"}:
+    elif seg_sel == "q0":
+        # Cascading rule: regenerating q0 updates ref_090_chained.png, so q1 must also refresh
+        want_keys = {"q0", "q1"}
+    elif seg_sel == "q2":
+        # Cascading rule: regenerating q2 updates ref_270_chained.png, so q3 must also refresh
+        want_keys = {"q2", "q3"}
+    elif seg_sel in {"q1", "q3"}:
         want_keys = {seg_sel}
     else:
         raise ValueError(f"--segment {seg_sel} is only valid with --mode 2half")
@@ -1219,18 +2226,47 @@ def run_video_stage(args: argparse.Namespace, prep_meta: dict, run_dir: Path) ->
         return uploaded[p_str]
 
     def _build_quarter_prompt(start_desc: str, end_desc: str, mid_motion: str) -> str:
-        return (
-            f"One single continuous unbroken locked-camera 90-degree 3D studio turntable quarter-turn animation of this exact "
-            f"full-volume three-dimensional {species_desc} plant (rendered in crisp botanical watercolor and fine dark ink line art) "
-            "on a pure solid #FFFFFF seamless white background, with ZERO cuts, ZERO jump cuts, ZERO cross-dissolves, and ZERO pauses. "
-            f"Use the first image ({start_desc}) as the exact starting frame and the second image ({end_desc}) as the exact final frame. "
-            "Right from the very first frame, smoothly rotate the entire 3D plant clockwise when viewed from above at a steady uniform "
-            f"angular velocity (30 degrees per second) around its fixed bottom-center trunk or stem axis—{mid_motion}—until arriving "
-            f"cleanly at the exact {end_desc} on the final frame. Maintain full 3D branch and foliage volume in parallax across every "
-            "frame (NEVER flatten into a 2D cardboard cutout, fade, morph-dissolve, or reverse direction). Locked static tripod camera, "
-            "zero camera pan, zero zoom, zero floor shadows, zero turntable pedestal, completely rigid foliage with zero wind sway, "
-            "exact hand-drawn botanical watercolor and fine dark ink outline style on every frame. Silent video."
+        return _build_quarter_prompt_text(species_desc, start_desc, end_desc, mid_motion)
+
+    def _eval_quarter_qc(stats_q: dict) -> tuple[bool, float, list[str]]:
+        mp = stats_q.get("motion_profile") or {}
+        rev = int(mp.get("reversal_windows", 0))
+        net_dx = float(mp.get("net_dx", 0.0))
+        spike = float(stats_q.get("cut_spike_ratio", 1.0))
+        min_wr = float(stats_q.get("min_width_ratio", 1.0))
+        blur_f = int(stats_q.get("blur_frames", 0))
+        reasons: list[str] = []
+        if rev > 0:
+            reasons.append(f"reversal_windows={rev}")
+        if net_dx > -3.0:
+            reasons.append(f"weak_or_ccw_net_dx={net_dx}")
+        if spike > 2.8:
+            reasons.append(f"cut_spike_ratio={spike}")
+        if min_wr < 0.58:
+            reasons.append(f"min_width_ratio={min_wr}")
+        if blur_f >= 7:
+            reasons.append(f"cross_dissolve_blur_frames={blur_f}")
+        score = (
+            (-rev * 50.0)
+            + min(abs(min(net_dx, 0.0)), 60.0)
+            - max(0.0, net_dx) * 4.0
+            - max(0.0, spike - 1.8) * 15.0
+            - max(0, blur_f - 4) * 3.0
+            + min_wr * 20.0
         )
+        return len(reasons) == 0, round(score, 3), reasons
+
+    def _postprocess_quarter(qk_cur: str, qmp4_cur: Path) -> tuple[Path, np.ndarray, dict]:
+        if qk_cur == "q0":
+            q_act, _, st_q = _maybe_trim_tail_snap(qmp4_cur, q0_trim_mp4, ref_090_chained)
+            fr_q, _ = _analyze_mp4(q_act)
+        elif qk_cur == "q2":
+            q_act, _, st_q = _maybe_trim_tail_snap(qmp4_cur, q2_trim_mp4, ref_270_chained)
+            fr_q, _ = _analyze_mp4(q_act)
+        else:
+            q_act = qmp4_cur
+            fr_q, st_q = _analyze_mp4(qmp4_cur)
+        return q_act, fr_q, st_q
 
     quarter_ids: dict[str, str | None] = {}
     quarter_elapsed: dict[str, float] = {}
@@ -1258,6 +2294,7 @@ def run_video_stage(args: argparse.Namespace, prep_meta: dict, run_dir: Path) ->
             start_path = ref_270_chained if ref_270_chained.exists() else Path(prep_meta["ref_270"])
             end_path = Path(prep_meta["ref_000"])
 
+        freshly_generated = False
         if qk in want_keys and (args.force or not qmp4.exists()):
             s_uri, s_mime = _upload_ref(start_path)
             e_uri, e_mime = _upload_ref(end_path)
@@ -1269,20 +2306,53 @@ def run_video_stage(args: argparse.Namespace, prep_meta: dict, run_dir: Path) ->
             )
             quarter_ids[qk] = qid
             quarter_elapsed[qk] = qel
+            freshly_generated = True
         else:
             quarter_ids[qk] = None
             quarter_elapsed[qk] = 0.0
 
         if qmp4.exists():
-            if qk == "q0":
-                q_active, _, stats_q = _maybe_trim_tail_snap(qmp4, q0_trim_mp4, ref_090_chained)
-                frames_q, _ = _analyze_mp4(q_active)
-            elif qk == "q2":
-                q_active, _, stats_q = _maybe_trim_tail_snap(qmp4, q2_trim_mp4, ref_270_chained)
-                frames_q, _ = _analyze_mp4(q_active)
-            else:
-                q_active = qmp4
-                frames_q, stats_q = _analyze_mp4(qmp4)
+            q_active, frames_q, stats_q = _postprocess_quarter(qk, qmp4)
+            qc_ok, qc_score, qc_reasons = _eval_quarter_qc(stats_q)
+            stats_q["qc_pass"] = qc_ok
+            stats_q["qc_score"] = qc_score
+            stats_q["qc_reasons"] = qc_reasons
+
+            if freshly_generated and not qc_ok:
+                print(
+                    f"[{args.plant_id}] [4quarter QC RETRY] {qk.upper()} failed motion gate "
+                    f"({', '.join(qc_reasons)}, dx_curve={stats_q.get('motion_profile', {}).get('dx_curve')}); "
+                    f"retrying {qk.upper()} once..."
+                )
+                bak_mp4 = qmp4.with_name(f"{qmp4.stem}_attempt1.mp4")
+                shutil.copy2(qmp4, bak_mp4)
+                s_uri, s_mime = _upload_ref(start_path)
+                e_uri, e_mime = _upload_ref(end_path)
+                prompt = _build_quarter_prompt(start_desc, end_desc, mid_motion)
+                qid2, qel2 = _generate_single_half_video(
+                    client, omni_mod, s_uri, s_mime, e_uri, e_mime, prompt, qmp4,
+                    args.video_model, args.duration, args.resolution, args.timeout, force=True,
+                )
+                quarter_elapsed[qk] = round(quarter_elapsed[qk] + qel2, 2)
+                q_active2, frames_q2, stats_q2 = _postprocess_quarter(qk, qmp4)
+                qc_ok2, qc_score2, qc_reasons2 = _eval_quarter_qc(stats_q2)
+                stats_q2["qc_pass"] = qc_ok2
+                stats_q2["qc_score"] = qc_score2
+                stats_q2["qc_reasons"] = qc_reasons2
+                stats_q2["retried_from_score"] = qc_score
+                if qc_ok2 or qc_score2 >= qc_score:
+                    q_active, frames_q, stats_q = q_active2, frames_q2, stats_q2
+                    quarter_ids[qk] = qid2
+                    bak_mp4.unlink(missing_ok=True)
+                    print(f"[{args.plant_id}] [4quarter QC RETRY] Adopted {qk.upper()} retry (score {qc_score} -> {qc_score2})")
+                else:
+                    shutil.move(str(bak_mp4), str(qmp4))
+                    q_active, frames_q, stats_q = _postprocess_quarter(qk, qmp4)
+                    stats_q["qc_pass"] = qc_ok
+                    stats_q["qc_score"] = qc_score
+                    stats_q["qc_reasons"] = qc_reasons
+                    stats_q["retry_rejected_score"] = qc_score2
+                    print(f"[{args.plant_id}] [4quarter QC RETRY] Restored {qk.upper()} attempt 1 (score {qc_score} > retry {qc_score2})")
 
             active_mp4s[qk] = str(q_active)
             quarter_frames[qk] = frames_q
@@ -1323,35 +2393,47 @@ def rebuild_video36_index(lab_root: Path | None = None, manifest_path: Path | No
         manifest_by_id = {p.get("name"): p for p in m_data.get("plants", []) if p.get("name")}
 
     species = []
-    for meta_file in sorted(resolved_lab_root.glob("plant_*_video36/metadata.json")):
+    for meta_file in sorted(resolved_lab_root.glob("*_video36/metadata.json")):
         if "_opt" in meta_file.parent.name:
             continue
         meta = json.loads(meta_file.read_text(encoding="utf-8"))
         if meta.get("published") is False:
             continue
-        pid = str(meta.get("plant_id") or meta_file.parent.name.replace("_video36", ""))
+        dir_stem = meta_file.parent.name[:-8] if meta_file.parent.name.endswith("_video36") else meta_file.parent.name.replace("_video36", "")
+        pid = str(meta.get("plant_id") or meta.get("asset_id") or dir_stem)
         rec = manifest_by_id.get(pid, {})
         ai = rec.get("ai_analysis") or {}
-        ptype = str(meta.get("plant_type") or ai.get("plant_type") or "shrub")
+        ptype = str(meta.get("plant_type") or meta.get("asset_type") or ai.get("plant_type") or "shrub")
         gallery_h = _pick_gallery_height(rec) if rec else float(meta.get("default_lab_height_px", 150.0))
-        species.append(
-            {
-                "plant_id": pid,
-                "label_ascii": str(meta.get("label_ascii") or _extract_ascii_genus(rec, pid)),
-                "display_name": str(meta.get("display_name") or rec.get("display_name") or pid),
-                "plant_type": ptype,
-                "path_prefix": str(meta.get("path_prefix") or f"assets/turntable_lab/{meta_file.parent.name}"),
-                "atlas_file": str(meta.get("atlas_file") or "atlas_36.webp"),
-                "hframes": int(meta.get("hframes", 6)),
-                "vframes": int(meta.get("vframes", 6)),
-                "frame_count": int(meta.get("frame_count", 36)),
-                "root_anchor_px": meta.get("root_anchor_px", [110.0, 212.0]),
-                "crown_h": float(meta.get("crown_h", 188.0)),
-                "root_width": float(meta.get("root_width", rec.get("root_width") or 22.0)),
-                "gallery_height_px": gallery_h,
-                "webp_bytes": int(meta.get("webp_bytes", 0)),
-            }
-        )
+        entry = {
+            "plant_id": pid,
+            "label_ascii": str(meta.get("label_ascii") or _extract_ascii_genus(rec, pid)),
+            "display_name": str(meta.get("display_name") or rec.get("display_name") or pid),
+            "plant_type": ptype,
+            "path_prefix": str(meta.get("path_prefix") or f"assets/turntable_lab/{meta_file.parent.name}"),
+            "atlas_file": str(meta.get("atlas_file") or "atlas_36.webp"),
+            "hframes": int(meta.get("hframes", 6)),
+            "vframes": int(meta.get("vframes", 6)),
+            "frame_count": int(meta.get("frame_count", 36)),
+            "root_anchor_px": meta.get("root_anchor_px", [110.0, 212.0]),
+            "crown_h": float(meta.get("crown_h", 188.0)),
+            "root_width": float(meta.get("root_width", rec.get("root_width") or 22.0)),
+            "gallery_height_px": gallery_h,
+            "webp_bytes": int(meta.get("webp_bytes", 0)),
+        }
+        surface_profile = str(meta.get("surface_profile") or "").strip()
+        if surface_profile:
+            entry["surface_profile"] = surface_profile
+        surface_atlas_file = str(meta.get("surface_atlas_file") or "").strip()
+        if surface_atlas_file and (meta_file.parent / surface_atlas_file).is_file():
+            entry["surface_atlas_file"] = surface_atlas_file
+            entry["surface_cell_w"] = int(
+                meta.get("surface_cell_w") or max(1, int(meta.get("cell_w", 440)) // 2)
+            )
+            entry["surface_cell_h"] = int(
+                meta.get("surface_cell_h") or max(1, int(meta.get("cell_h", 440)) // 2)
+            )
+        species.append(entry)
 
     resolved_lab_root.mkdir(parents=True, exist_ok=True)
     out_path = resolved_lab_root / "video36_index.json"
@@ -1361,11 +2443,24 @@ def rebuild_video36_index(lab_root: Path | None = None, manifest_path: Path | No
     return out_path
 
 
+def _load_video36_qa_gate():
+    import video36_qa_gate
+
+    return video36_qa_gate
+
+
 def run_atlas_stage(args: argparse.Namespace, prep_meta: dict, run_dir: Path) -> dict:
     out_dir = LAB_ROOT / f"{args.plant_id}_video36"
     resolved_key = prep_meta["resolved_key_mode"] if args.key_mode == "auto" else args.key_mode
     mode = getattr(args, "mode", prep_meta.get("mode", "2half"))
     published = not bool(getattr(args, "draft", False))
+    sampling_mode = str(getattr(args, "sampling", "arclength"))
+    cell_size = int(getattr(args, "cell_size", 440))
+    crown_h_arg = getattr(args, "crown_h", None)
+    target_crown_h = float(crown_h_arg) if crown_h_arg is not None else round(188.0 * (cell_size / 220.0), 2)
+    catalog_plant_type = str(prep_meta.get("plant_type") or "shrub")
+    plant_type_override = getattr(args, "plant_type_override", None)
+    atlas_plant_type = str(plant_type_override).strip() if plant_type_override else catalog_plant_type
 
     if mode == "4quarter":
         q_stems = ("q0_0_90", "q1_90_180", "q2_180_270", "q3_270_360")
@@ -1387,39 +2482,110 @@ def run_atlas_stage(args: argparse.Namespace, prep_meta: dict, run_dir: Path) ->
             out_dir=out_dir,
             reverse_spin=False,
             frame_count=36,
-            cell_size=220,
-            target_crown_h=188.0,
-            sampling="arclength",
+            cell_size=cell_size,
+            target_crown_h=target_crown_h,
+            sampling=sampling_mode,
             stitch_segments=q_paths,
             path_prefix=f"assets/turntable_lab/{args.plant_id}_video36",
             key_mode=resolved_key,
             plant_id=args.plant_id,
             display_name=prep_meta["display_name"],
             label_ascii=prep_meta["label_ascii"],
-            plant_type=prep_meta["plant_type"],
+            plant_type=atlas_plant_type,
             root_width=float(prep_meta["root_width"]),
             lab_height=float(prep_meta["gallery_height_px"]),
             published=published,
         )
+    elif mode == "openloop":
+        plan_path = run_dir / "openloop_plan.json"
+        if not plan_path.exists():
+            raise FileNotFoundError(f"Missing {plan_path}; run --stages video --mode openloop first")
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        rev_flag = bool(plan.get("reverse_spin", False)) ^ bool(getattr(args, "reverse_first_half", False))
+        if plan.get("closure_mode") == "self_360":
+            meta = build_video_atlas(
+                input_mp4=Path(plan["single_mp4"]),
+                out_dir=out_dir,
+                reverse_spin=rev_flag,
+                frame_count=36,
+                cell_size=cell_size,
+                target_crown_h=target_crown_h,
+                sampling=sampling_mode,
+                path_prefix=f"assets/turntable_lab/{args.plant_id}_video36",
+                key_mode=resolved_key,
+                plant_id=args.plant_id,
+                display_name=prep_meta["display_name"],
+                label_ascii=prep_meta["label_ascii"],
+                plant_type=atlas_plant_type,
+                root_width=float(prep_meta["root_width"]),
+                lab_height=float(prep_meta["gallery_height_px"]),
+                published=published,
+                harmonize_openloop=True,
+            )
+        else:
+            seg_paths = [Path(p) for p in plan["segments"]]
+            seg_counts = [int(c) for c in plan["segment_counts"]]
+            meta = build_video_atlas(
+                input_mp4=seg_paths[0],
+                out_dir=out_dir,
+                reverse_spin=rev_flag,
+                frame_count=36,
+                cell_size=cell_size,
+                target_crown_h=target_crown_h,
+                sampling=sampling_mode,
+                stitch_segments=seg_paths,
+                segment_frame_counts=seg_counts,
+                path_prefix=f"assets/turntable_lab/{args.plant_id}_video36",
+                key_mode=resolved_key,
+                plant_id=args.plant_id,
+                display_name=prep_meta["display_name"],
+                label_ascii=prep_meta["label_ascii"],
+                plant_type=atlas_plant_type,
+                root_width=float(prep_meta["root_width"]),
+                lab_height=float(prep_meta["gallery_height_px"]),
+                published=published,
+                harmonize_openloop=True,
+            )
     elif mode == "single360":
         single_mp4 = run_dir / "single_360.mp4"
         if not single_mp4.exists():
             raise FileNotFoundError(f"Missing {single_mp4}; upload or generate single_360.mp4 first")
+        if getattr(args, "auto_key_mode", False):
+            try:
+                import imageio.v3 as iio
+
+                qa_mod = _load_video36_qa_gate()
+                raw_frames = iio.imread(str(single_mp4), plugin="FFMPEG")
+                km_res = qa_mod.choose_best_key_mode(raw_frames)
+                if km_res.get("petal_puncture_detected"):
+                    print(
+                        f"[{args.plant_id}] [Gate 3 auto-key-mode] White-petal puncture detected "
+                        f"(drop={km_res['drop_pct']}% > {km_res['threshold_pct']}%); "
+                        f"switching key_mode '{resolved_key}' -> 'strict_pockets'"
+                    )
+                    resolved_key = "strict_pockets"
+                else:
+                    print(
+                        f"[{args.plant_id}] [Gate 3 auto-key-mode] No white-petal puncture "
+                        f"(drop={km_res['drop_pct']}%); keeping key_mode '{resolved_key}'"
+                    )
+            except Exception as exc:
+                print(f"[{args.plant_id}] [warn] Gate 3 auto-key-mode skipped: {exc}")
         meta = build_video_atlas(
             input_mp4=single_mp4,
             out_dir=out_dir,
             reverse_spin=bool(getattr(args, "reverse_first_half", False)),
             frame_count=36,
-            cell_size=220,
-            target_crown_h=188.0,
-            sampling="arclength",
+            cell_size=cell_size,
+            target_crown_h=target_crown_h,
+            sampling=sampling_mode,
             stitch_second_half=None,
             path_prefix=f"assets/turntable_lab/{args.plant_id}_video36",
             key_mode=resolved_key,
             plant_id=args.plant_id,
             display_name=prep_meta["display_name"],
             label_ascii=prep_meta["label_ascii"],
-            plant_type=prep_meta["plant_type"],
+            plant_type=atlas_plant_type,
             root_width=float(prep_meta["root_width"]),
             lab_height=float(prep_meta["gallery_height_px"]),
             published=published,
@@ -1434,9 +2600,9 @@ def run_atlas_stage(args: argparse.Namespace, prep_meta: dict, run_dir: Path) ->
             out_dir=out_dir,
             reverse_spin=False,
             frame_count=36,
-            cell_size=220,
-            target_crown_h=188.0,
-            sampling="arclength",
+            cell_size=cell_size,
+            target_crown_h=target_crown_h,
+            sampling=sampling_mode,
             stitch_second_half=half_b_mp4,
             second_half_start=0,
             second_half_end=-1,
@@ -1447,26 +2613,55 @@ def run_atlas_stage(args: argparse.Namespace, prep_meta: dict, run_dir: Path) ->
             plant_id=args.plant_id,
             display_name=prep_meta["display_name"],
             label_ascii=prep_meta["label_ascii"],
-            plant_type=prep_meta["plant_type"],
+            plant_type=atlas_plant_type,
             root_width=float(prep_meta["root_width"]),
             lab_height=float(prep_meta["gallery_height_px"]),
             published=published,
         )
+
+    meta_path = out_dir / "metadata.json"
+    if plant_type_override and atlas_plant_type != catalog_plant_type:
+        meta["plant_type"] = catalog_plant_type
+        meta["root_detector_plant_type_override"] = atlas_plant_type
+        if meta_path.is_file():
+            tmp_meta = meta_path.with_suffix(".json.tmp")
+            tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_meta.replace(meta_path)
+
+    single_mp4_cand = run_dir / "single_360.mp4"
+    single_mp4_if_exists = single_mp4_cand if single_mp4_cand.is_file() else None
+    try:
+        qa_mod = _load_video36_qa_gate()
+        qa_gate = qa_mod.evaluate_atlas_gate(
+            out_dir,
+            mp4_path=single_mp4_if_exists,
+            write_metadata=True,
+        )
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        else:
+            meta["qa_gate"] = qa_gate
+        print(json.dumps({"plant_id": args.plant_id, "qa_gate": qa_gate}, ensure_ascii=False, indent=2))
+    except Exception as exc:
+        print(f"[{args.plant_id}] [warn] Gate 3 atlas audit skipped: {exc}")
 
     rebuild_video36_index()
     return meta
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="End-to-end 360-deg Video Turntable Atlas Pipeline (4quarter / 2half / single360)")
+    parser = argparse.ArgumentParser(description="End-to-end 360-deg Video Turntable Atlas Pipeline (openloop / 4quarter / 2half / single360)")
     parser.add_argument("--plant-id", required=True, help="Manifest plant ID, e.g. plant_0005")
-    parser.add_argument("--mode", choices=["4quarter", "2half", "single360"], default="2half")
+    parser.add_argument("--mode", choices=["openloop", "4quarter", "2half", "single360"], default="2half")
     parser.add_argument("--stages", choices=["all", "prep", "video", "atlas"], default="all")
     parser.add_argument("--front-image", type=Path, default=None)
     parser.add_argument("--right-image", type=Path, default=None, help="Explicit 90-deg right-side image")
     parser.add_argument("--back-image", type=Path, default=None)
     parser.add_argument("--left-image", type=Path, default=None, help="Explicit 270-deg left-side image")
     parser.add_argument("--key-mode", choices=["auto", "pockets", "strict_pockets", "border_only"], default="auto")
+    parser.add_argument("--auto-key-mode", action="store_true", help="Run Gate 3 white-petal puncture check in single360 atlas stage and switch to strict_pockets if needed")
+    parser.add_argument("--plant-type-override", default=None, help="Override plant_type for root-anchor detection during atlas slicing while preserving catalog plant_type in metadata.json")
+    parser.add_argument("--sampling", choices=["arclength", "linear"], default="arclength", help="Frame sampling strategy for 36F atlas slicing")
     parser.add_argument("--image-model", default="gemini-nano-banana-2.1")
     parser.add_argument("--video-model", default="gemini-omni-1.2-flash")
     parser.add_argument("--duration", default="3s")
@@ -1479,6 +2674,8 @@ def main() -> int:
     parser.add_argument("--mirror-q0-for-270", action="store_true", help="Use horizontally flipped chained Q0 end frame as Q2 270-deg guide")
     parser.add_argument("--reverse-first-half", action="store_true")
     parser.add_argument("--reverse-second-half", action="store_true")
+    parser.add_argument("--cell-size", type=int, default=440)
+    parser.add_argument("--crown-h", type=float, default=None)
     args = parser.parse_args()
 
     rec = _load_manifest_record(args.plant_id)

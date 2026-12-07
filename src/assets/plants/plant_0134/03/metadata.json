@@ -1,0 +1,45 @@
+{
+    "name": "plant_0134",
+    "display_name": "银杏",
+    "variant_id": "03",
+    "width": 253,
+    "height": 250,
+    "root_anchor": [
+        0.4952,
+        0.996
+    ],
+    "root_x": 125.28,
+    "root_y": 249,
+    "root_width": 88,
+    "root_ratio": 0.348,
+    "ground_ellipse": [
+        88,
+        48
+    ],
+    "layers": [
+        "layer-red",
+        "layer-green",
+        "layer-blue"
+    ],
+    "source_image": "candidate_plant_0134_银杏_v31_3d.png",
+    "true_color": true,
+    "created_at": 1795679892,
+    "status": "ready",
+    "ai_analysis": {
+        "zh_name": "银杏",
+        "scientific_name": "Ginkgo biloba",
+        "botanical_height_m": [
+            20.0,
+            35.0
+        ],
+        "plant_type": "tree",
+        "growth_habit": "canopy",
+        "suggested_game_height_px": [
+            180,
+            220
+        ],
+        "brief": "银杏为落叶乔木，树冠宽卵形，叶片扇形，秋季变金黄，雌雄异株。",
+        "status": "success"
+    },
+    "enabled": true
+}

@@ -513,11 +513,11 @@
         <blockquote id="inspectorGolden" class="inspector-golden" hidden></blockquote>
     </dialog>
 
-    <iframe id="godot-frame" src="godot_web/index.html?v=047" title="Godot 4 2.5D Zen Lighting Engine"></iframe>
+    <iframe id="godot-frame" src="godot_web/index.html?v=072" title="Godot 4 2.5D Zen Lighting Engine"></iframe>
     <script>
         (function () {
             var q = new URLSearchParams(window.location.search);
-            q.set("v", "047");
+            q.set("v", "072");
             var frame = document.getElementById("godot-frame");
             frame.src = "godot_web/index.html?" + q.toString();
 
@@ -650,6 +650,7 @@
                 randomGarden: function (count) { return dispatchBridgeCommand("random_garden", { count: count || 36 }); },
                 setOrbit: function (angleDeg, snap) { return dispatchBridgeCommand("set_orbit", { angle_deg: angleDeg || 0, snap: snap !== false }); },
                 setWeather: function (preset) { return dispatchBridgeCommand("set_weather", { preset: preset || "day" }); },
+                setMaterialPalette: function (opts) { return dispatchBridgeCommand("set_material_palette", opts || {}); },
                 getState: function () {
                     return new Promise(function (resolve) {
                         pendingStateResolvers.push(resolve);
@@ -675,7 +676,7 @@
                 try {
                     var results = await Promise.all([
                         fetch("assets/plants/manifest.json").then(function (r) { return r.json(); }),
-                        fetch("assets/turntable_lab/video36_index.json?v=047").then(function (r) { return r.ok ? r.json() : { species: [] }; }).catch(function () { return { species: [] }; }),
+                        fetch("assets/turntable_lab/video36_index.json?v=072").then(function (r) { return r.ok ? r.json() : { species: [] }; }).catch(function () { return { species: [] }; }),
                     ]);
                     var man = results[0];
                     var v36 = results[1];
@@ -706,7 +707,7 @@
             function pickThumbUrl(rec) {
                 var v36 = video36Map.get(rec.name);
                 if (v36) {
-                    return { isAtlas: true, src: (v36.path_prefix + "/" + (v36.atlas_file || "atlas_36.webp") + "?v=047") };
+                    return { isAtlas: true, src: (v36.path_prefix + "/" + (v36.atlas_file || "atlas_36.webp") + "?v=072") };
                 }
                 var layers = rec.layer_files || [];
                 var green = layers.find(function (l) { return l.slot === "green"; }) || layers[0];

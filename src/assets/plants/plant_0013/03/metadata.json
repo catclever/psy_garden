@@ -1,0 +1,45 @@
+{
+    "name": "plant_0013",
+    "display_name": "王族海棠",
+    "variant_id": "03",
+    "width": 246,
+    "height": 250,
+    "root_anchor": [
+        0.4898,
+        0.996
+    ],
+    "root_x": 120.49,
+    "root_y": 249,
+    "root_width": 45,
+    "root_ratio": 0.183,
+    "ground_ellipse": [
+        45,
+        25
+    ],
+    "layers": [
+        "layer-red",
+        "layer-green",
+        "layer-blue"
+    ],
+    "source_image": "candidate_plant_0013_王族海棠_v31_3d.png",
+    "true_color": true,
+    "created_at": 1795679891,
+    "status": "ready",
+    "ai_analysis": {
+        "zh_name": "王族海棠",
+        "scientific_name": "Malus 'Royalty'",
+        "botanical_height_m": [
+            4.0,
+            7.0
+        ],
+        "plant_type": "tree",
+        "growth_habit": "canopy",
+        "suggested_game_height_px": [
+            160,
+            185
+        ],
+        "brief": "落葉小喬木，葉片全季深紫紅色，春季盛開深紫紅繁花，觀賞價值高。",
+        "status": "success"
+    },
+    "enabled": true
+}
